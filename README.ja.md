@@ -4,7 +4,7 @@
 
 **時刻と気象を渡すと、その空を概ね再現できる** レンダラです。
 WebGLのフラグメントシェーダ1枚、依存ライブラリなし・DOMにもフレームワークにも依存しません。
-実際の動作は `examples/` のサンプルをご覧ください。
+実際の動作は **[デモサイト](https://takustaqu.github.io/atmosphere/)** か、`examples/` のサンプルをご覧ください。
 
 ```ts
 import { Atmosphere } from '@takustaqu/atmosphere';

@@ -4,7 +4,7 @@ English | [日本語](README.ja.md)
 
 **Pass in a time and a weather, and it roughly reproduces that sky.**
 One WebGL fragment shader, no dependencies, no DOM or framework dependency.
-See the samples in `examples/` to see it in action.
+See it running on the **[demo site](https://takustaqu.github.io/atmosphere/)**, or the samples in `examples/`.
 
 ```ts
 import { Atmosphere } from '@takustaqu/atmosphere';
