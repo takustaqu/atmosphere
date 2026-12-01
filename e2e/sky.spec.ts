@@ -410,7 +410,8 @@ test.describe('render state reuse', () => {
 
       // The single-pass renderer should not resend a constant sky's inputs.
       // (A split frame intentionally changes its viewport/mode twice.)
-      const still = new window.AtmosphereRenderer(canvas, { compile: 'sync' });
+      const ready: boolean[] = [];
+      const still = new window.AtmosphereRenderer(canvas, { compile: 'sync', onReady: ok => ready.push(ok) });
       let calls = 0;
       for (const name of ['uniform1f', 'uniform2f', 'uniform3f', 'uniform4f'] as const) {
         const original = gl[name].bind(gl);
@@ -424,12 +425,13 @@ test.describe('render state reuse', () => {
       still.render(100.1, s, camera, 41.8, 7.4);
       const advancing = calls;
       still.dispose({ loseContext: true });
-      return { max, measured: measured !== null, error, first, repeated, advancing };
+      return { max, measured: measured !== null, error, first, repeated, advancing, ready };
     });
     expect(result.measured).toBe(true);
     expect(result.error).toBe(0);
     expect(result.max).toBe(0);
     expect(result.first).toBeGreaterThan(10);
+    expect(result.ready).toEqual([true]);
     expect(result.repeated).toBe(0);
     expect(result.advancing).toBeGreaterThan(0);
     expect(result.advancing).toBeLessThan(8);

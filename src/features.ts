@@ -8,6 +8,7 @@
 
 import { parheliaPlates } from './parhelia.js';
 import type { RendererOptions } from './renderer.js';
+import { hasVisibleScenery } from './scenery.js';
 import type { AtmosphereState, Camera } from './state.js';
 import { sunShape } from './sundisc.js';
 
@@ -159,7 +160,7 @@ export function cbVolumetricShare(distance: number): number {
  */
 export function featureKey(s: AtmosphereState, rays = 0, cumulonimbus: CumulonimbusMode = 'auto', evo?: number): number {
   let k = 0;
-  if (s.scenery) k |= FEATURE.SCENERY;
+  if (hasVisibleScenery(s.scenery)) k |= FEATURE.SCENERY;
   if (s.ground.sea > 0.001) k |= FEATURE.SEA;
   if (s.celestial.aurora > 0.001) k |= FEATURE.AURORA;
   if (s.particles.contrails > 0.001) k |= FEATURE.CONTRAILS;

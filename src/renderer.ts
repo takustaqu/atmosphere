@@ -27,6 +27,7 @@ import {
 } from './light.js';
 import { NOISE_SIZE, noiseLattice, noiseQuads } from './noise.js';
 import { parheliaAmounts, parheliaRects, parheliaShape } from './parhelia.js';
+import { hasVisibleScenery } from './scenery.js';
 import { SOFT_SLOT, SkyCacheScheduler, stackSignature, stateAhead, type CacheBuild, type Keyframe as CacheKeyframe, type SkyCacheOptions } from './skycache.js';
 import { MORPH_FRAG } from './shaders/morph.js';
 import { fragSource } from './shaders/variants.js';
@@ -573,7 +574,7 @@ export class AtmosphereRenderer {
     if (s && this.opts.variants === 'shared') {
       // These independent controls stay off through interpolation if both endpoints
       // are off. Keep all interacting cloud, solar and lunar effects together.
-      if (!s.scenery) features &= ~FEATURE.SCENERY;
+      if (!hasVisibleScenery(s.scenery)) features &= ~FEATURE.SCENERY;
       if (s.celestial.aurora === 0) features &= ~FEATURE.AURORA;
       if (s.particles.contrails === 0) features &= ~FEATURE.CONTRAILS;
       if (s.polarizer.strength === 0) features &= ~FEATURE.POLARIZER;
@@ -1078,7 +1079,6 @@ export class AtmosphereRenderer {
     gl.uniform1i(v.u.u_morph?.location ?? null, 7);
     v.linked = true;
     if (!this.reported && (v.key === this.wanted || v.key === this.firstPaint)) {
-      this.reported = true;
       this.notifyReady(true);
     }
   }
@@ -1110,6 +1110,7 @@ export class AtmosphereRenderer {
   }
 
   private notifyReady(available: boolean): void {
+    if (available) this.reported = true;
     this.opts.onReady?.(available);
   }
 

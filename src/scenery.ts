@@ -36,13 +36,27 @@ function placement(p: SkyPlacement | undefined, elevation: number, radius: numbe
   };
 }
 
-export function resolveScenery(input?: SceneryInput | null): Scenery | undefined {
-  if (!input) return undefined;
+function makeScenery(input: SceneryInput): Scenery {
   return {
     lighthouse: placement(input.lighthouse, 0.075, 0.005, 0.04),
     lights: [0, 1].map(i => placement(input.lights?.[i], 0.025, 0.008, 0.1)),
     clouds: [0, 1].map(i => placement(input.clouds?.[i], 0.25, 0.16, 1)),
   };
+}
+
+export function hasVisibleScenery(s?: Scenery): boolean {
+  if (!s) return false;
+  if (s.lighthouse.strength > 0) return true;
+  for (let i = 0; i < 2; i++) {
+    if (s.lights[i]?.strength > 0 || s.clouds[i]?.strength > 0) return true;
+  }
+  return false;
+}
+
+export function resolveScenery(input?: SceneryInput | null): Scenery | undefined {
+  if (!input) return undefined;
+  const s = makeScenery(input);
+  return hasVisibleScenery(s) ? s : undefined;
 }
 
 export function copyScenery(s?: Scenery): Scenery | undefined {
@@ -66,12 +80,12 @@ function follow(p: Placement, target: Placement | undefined, k: number): boolean
 }
 
 export function followScenery(current: Scenery | undefined, target: Scenery | undefined, k: number): Scenery | undefined {
-  if (!current && !target) return undefined;
-  const s = current ?? resolveScenery({})!;
+  if (!current && !hasVisibleScenery(target)) return undefined;
+  const s = current ?? makeScenery({});
   let visible = follow(s.lighthouse, target?.lighthouse, k);
   for (let i = 0; i < 2; i++) {
     visible = follow(s.lights[i], target?.lights[i], k) || visible;
     visible = follow(s.clouds[i], target?.clouds[i], k) || visible;
   }
-  return visible || target ? s : undefined;
+  return visible ? s : undefined;
 }

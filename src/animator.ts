@@ -3,7 +3,7 @@
 // Independent of the renderer (no DOM dependency), so it can be used from any
 // custom render loop.
 
-import { copyScenery, followScenery } from './scenery.js';
+import { followScenery, resolveScenery } from './scenery.js';
 import { CLOUD_GENERA_IDS } from './clouds.js';
 import type { AtmosphereState } from './state.js';
 
@@ -54,7 +54,7 @@ function copyNested(s: AtmosphereState): Pick<AtmosphereState, 'filter' | 'tone'
     lens: { ...s.lens },
     particles: { ...s.particles },
     ground: { ...s.ground },
-    scenery: copyScenery(s.scenery),
+    scenery: resolveScenery(s.scenery),
     sunset: { ...s.sunset },
     sun: { ...s.sun },
     clouds: { ...s.clouds },
