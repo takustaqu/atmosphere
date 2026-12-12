@@ -50,6 +50,13 @@ export function stripGlsl(src) {
 export const SHADERS = {
   'shaders/vert.ts': ['VERT'],
   'shaders/sky.ts': ['FRAG'],
+  'shaders/scenery.ts': ['SCENERY'],
+  'shaders/celestial.ts': ['CELESTIAL_FUNCTIONS', 'CELESTIAL_LIGHT'],
+  'shaders/clouds.ts': ['CLOUD_FIELDS', 'CLOUD_FORMS', 'UPPER_CLOUDS', 'LOW_CLOUDS'],
+  'shaders/thunderhead.ts': ['THUNDERHEAD_FUNCTIONS'],
+  'shaders/thunderheadLayer.ts': ['THUNDERHEAD_LAYER'],
+  'shaders/sea.ts': ['WAVES', 'GROUND_AND_SEA'],
+  'shaders/precipitation.ts': ['SNOWFLAKES', 'PRECIPITATION'],
   'shaders/morph.ts': ['MORPH_FRAG'],
 };
 

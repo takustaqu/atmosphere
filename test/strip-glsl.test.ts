@@ -55,8 +55,13 @@ describe('stripSource', () => {
   }
 
   it('takes out most of the fragment shader', () => {
-    const source = read('shaders/sky.ts');
-    expect((stripSource('shaders/sky.ts', source) as string).length).toBeLessThan(source.length * 0.5);
+    let original = 0, stripped = 0;
+    for (const file of Object.keys(listed)) {
+      const source = read(file);
+      original += source.length;
+      stripped += stripSource(file, source).length;
+    }
+    expect(stripped).toBeLessThan(original * 0.5);
   });
 
   it('knows every shader in src/, and finds none anywhere else', () => {
