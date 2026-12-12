@@ -474,10 +474,11 @@ export class AtmosphereRenderer {
    * where each variant is compiled on the spot when first needed.
    */
   get ready(): boolean {
-    if (!this.gl) return false;
-    if (!this.parallel) return true;
-    return !!this.variants.get(this.wanted)?.linked || this.current !== null
-      || !!this.variants.get(this.firstPaint)?.linked;
+    if (!this.gl || this.lost) return false;
+    if (!this.parallel || this.current) return true;
+    const wanted = this.variants.get(this.wanted);
+    const drawable = wanted?.failed ? this.variants.get(0) : wanted;
+    return !!drawable?.linked || !!this.variants.get(this.firstPaint)?.linked;
   }
 
   /**
@@ -1078,9 +1079,7 @@ export class AtmosphereRenderer {
     gl.uniform1i(v.u.u_flow2?.location ?? null, 6);
     gl.uniform1i(v.u.u_morph?.location ?? null, 7);
     v.linked = true;
-    if (!this.reported && (v.key === this.wanted || v.key === this.firstPaint)) {
-      this.notifyReady(true);
-    }
+    if (!this.reported && this.ready) this.notifyReady(true);
   }
 
   /**
@@ -1090,7 +1089,11 @@ export class AtmosphereRenderer {
    */
   private onVariantFailed(v: Variant): void {
     if (v.key !== 0) {
-      if (v.key === this.wanted && !this.reported) this.ensure(0);
+      if (v.key === this.wanted && !this.reported) {
+        this.ensure(0);
+        // The fallback may already have linked while this variant was pending.
+        if (!this.reported && this.ready) this.notifyReady(true);
+      }
       return;
     }
     const gl = this.gl;

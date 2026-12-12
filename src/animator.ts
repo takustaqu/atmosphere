@@ -10,7 +10,8 @@ import type { AtmosphereState } from './state.js';
 export interface AnimatorOptions {
   /**
    * time constant of the following, in seconds. Larger = weather changes arrive
-   * more slowly. (Rain and snow stop in a quarter of it: see `FALL_STOP`.)
+   * more slowly. Zero or less applies the target immediately. Rain and snow
+   * stop in a quarter of the time constant (see `FALL_STOP`).
    */
   tau?: number;
   /** wind's base speed, and its acceleration from strong wind */
@@ -99,7 +100,7 @@ export class StateAnimator {
   step(target: AtmosphereState, dt: number): void {
     const o = this.opts;
     const c = this.current;
-    const k = 1 - Math.exp(-dt / o.tau);
+    const k = o.tau <= 0 ? 1 : 1 - Math.exp(-dt / o.tau);
 
     const beforeTod = c.timeOfDay;
     c.timeOfDay = lerpWrapped(c.timeOfDay, target.timeOfDay, k, 24);
@@ -130,7 +131,7 @@ export class StateAnimator {
     // and the streaks are drawn until it is next to nothing: the last flakes
     // were still crossing the next sky eight seconds after a cut, and a
     // storm's rain was still coming down two scenes later
-    const kStop = 1 - Math.exp(-dt / (o.tau * FALL_STOP));
+    const kStop = o.tau <= 0 ? 1 : 1 - Math.exp(-dt / (o.tau * FALL_STOP));
     c.rain += (target.rain - c.rain) * (target.rain < c.rain ? kStop : k);
     c.snow += (target.snow - c.snow) * (target.snow < c.snow ? kStop : k);
     c.wind += (target.wind - c.wind) * k;

@@ -92,6 +92,34 @@ async function settled(page: Page, selector: string): Promise<Picture> {
 }
 
 test.describe('a still frame', () => {
+  test('keeps the display size of an intrinsic canvas and follows responsive CSS', async ({ page }) => {
+    await open(page, 'no-preference');
+    const sizes = await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas')!;
+      document.querySelector('style')!.remove();
+      canvas.width = 640;
+      canvas.height = 360;
+      const sky = new window.Atmosphere(canvas, { autoStart: false, resolutionScale: 0.5 });
+      const measure = async () => {
+        for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+        return [canvas.clientWidth, canvas.clientHeight, canvas.width, canvas.height];
+      };
+      const intrinsic = await measure();
+      sky.dispose();
+      canvas.style.cssText = 'width: 100%; height: 180px';
+      document.body.style.width = '320px';
+      const responsive = new window.Atmosphere(canvas, { autoStart: false, resolutionScale: 0.5 });
+      const before = await measure();
+      document.body.style.width = '480px';
+      const after = await measure();
+      responsive.dispose({ loseContext: true });
+      return { intrinsic, before, after };
+    });
+    expect(sizes.intrinsic).toEqual([640, 360, 320, 180]);
+    expect(sizes.before).toEqual([320, 180, 160, 90]);
+    expect(sizes.after).toEqual([480, 180, 240, 90]);
+  });
+
   test('under reduced motion stays up through a resize', async ({ page }) => {
     await open(page, 'reduce');
     await page.evaluate(() => {
@@ -313,6 +341,32 @@ test.describe('the lens and the sun', () => {
 });
 
 test.describe('settling', () => {
+  test('reports a linked fallback after the first feature program fails', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas')!;
+      const gl = canvas.getContext('webgl')!;
+      if (!gl.getExtension('KHR_parallel_shader_compile')) return null;
+      const get = gl.getProgramParameter.bind(gl);
+      let links = 0;
+      gl.getProgramParameter = (program, name) => {
+        if (name === gl.LINK_STATUS && ++links === 1) return false;
+        return get(program, name);
+      };
+      const events: boolean[] = [];
+      const sky = new window.Atmosphere(canvas, {
+        autoStart: false, time: 14, weather: 'clear', ground: 'sea', onReady: ok => events.push(ok),
+      });
+      sky.jump();
+      const settled = await sky.whenSettled();
+      const ready = sky.ready;
+      sky.dispose({ loseContext: true });
+      return { links, events, settled, ready };
+    });
+    test.skip(result === null, 'Requires parallel shader compilation');
+    expect(result).toEqual({ links: 2, events: [true], settled: true, ready: true });
+  });
+
   test('is said after the start and again after a set() that needs a new variant', async ({ page }) => {
     await open(page, 'no-preference');
     const said = () => page.evaluate(() => (window as unknown as { said: boolean[] }).said);

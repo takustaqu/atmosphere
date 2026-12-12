@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.1 — 2026-12-12
+
+- Kept intrinsically sized canvases from shrinking on every resize and preserved responsive CSS sizing.
+- Fixed duplicate readiness notifications during synchronous compilation and missing notifications when the first shader falls back to the basic program.
+- Made `whenSettled()` track changes to `cloudScale` and `rays`, and finish when the loop stops after linking.
+- Kept the sky cache at full detail near the zenith once its keyframes are ready.
+- Handled short scenery lists, released the scenery shader after the last placement fades out, and made nonpositive animation time constants apply changes immediately.
+- Fixed whole minutes displaying one minute early in `formatTod()`.
+
 ## 0.15.0 — 2026-11-20
 
 - Added optional world-space scenery: a lighthouse with a rotating beacon, two independently placed lights with water reflections, and two cloud banks with fixed centers.

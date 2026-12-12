@@ -270,6 +270,39 @@ describe('settling', () => {
   /** the variant landing */
   const link = (renderer: InstanceType<typeof FakeRenderer>) => { renderer.linked = true; renderer.opts.onLinked?.(); };
 
+  it.each(['cloudScale', 'rays'] as const)('prepares %s before the next tick', async setting => {
+    const { sky, renderer } = mount({ cloudScale: 1 });
+    link(renderer);
+    frame();
+    needsNew(renderer);
+    sky[setting] = 0.5;
+    expect(sky.settled).toBe(false);
+    const waiting = sky.whenSettled();
+    link(renderer);
+    frame();
+    await expect(waiting).resolves.toBe(true);
+  });
+
+  it('settles if stopped between linking and the next tick', async () => {
+    const onSettled = vi.fn();
+    const { sky, renderer } = mount({ onSettled });
+    const waiting = sky.whenSettled();
+    link(renderer);
+    expect(sky.settled).toBe(false);
+    sky.stop();
+    expect(sky.settled).toBe(true);
+    await expect(waiting).resolves.toBe(true);
+    expect(onSettled).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it('resolves false if disposed between linking and the next tick', async () => {
+    const { sky, renderer } = mount({});
+    const waiting = sky.whenSettled();
+    link(renderer);
+    sky.dispose();
+    await expect(waiting).resolves.toBe(false);
+  });
+
   it('says so once the first variant is in and has been drawn', async () => {
     const onSettled = vi.fn();
     const { sky, renderer } = mount({ fps: 60, onSettled });

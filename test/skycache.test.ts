@@ -68,6 +68,16 @@ describe('stateAhead', () => {
 });
 
 describe('SkyCacheScheduler', () => {
+  it.each([1.04, 1.3])('keeps its keyframes near the zenith at pitch %s', pitch => {
+    for (const region of ['view', 'panorama'] as const) {
+      const cache = new SkyCacheScheduler({ region, frames: 10 });
+      const camera = { yaw: 0, pitch, fov: 1 };
+      const plans = Array.from({ length: 120 }, (_, i) => cache.frame(frame({ camera }, i)));
+      expect(plans.filter(p => p.builds.some(b => b.key.slot === SOFT_SLOT))).toHaveLength(1);
+      expect(plans.slice(21).every(p => p.reason === 'ok')).toBe(true);
+    }
+  });
+
   it('starts from the soft map, hands over to keyframe 0, then shows each pair across N frames', () => {
     const N = 10;
     const c = new SkyCacheScheduler({ frames: N });

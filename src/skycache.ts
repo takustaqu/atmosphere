@@ -395,7 +395,8 @@ export class SkyCacheScheduler {
     const azNeed = (ext0.full ? TAU : ext0.azHi - ext0.azLo) + 2 * this.margin;
     const narrow = this.region === 'view' && this.size[0] > 0 && azNeed * this.texelsPerRad > this.size[0] - 4
       && this.size[0] < Math.ceil(TAU * this.texelsPerRad) + 2;
-    if (!this.texelsPerRad || Math.abs(want / this.texelsPerRad - 1) > 0.2 || ext0.elHi + 0.05 > this.top || narrow) {
+    const tooLow = this.top < Math.PI / 2 && ext0.elHi + 0.05 > this.top;
+    if (!this.texelsPerRad || Math.abs(want / this.texelsPerRad - 1) > 0.2 || tooLow || narrow) {
       const top = topNeed > Math.PI / 2 - 0.35 ? Math.PI / 2 : topNeed;
       const whole = Math.ceil(TAU * want) + 2;
       const W = this.region === 'view' ? Math.min(whole, Math.ceil(azNeed * 1.4 * want) + 2) : whole;
@@ -511,7 +512,10 @@ export class SkyCacheScheduler {
       if (!k || k.built < k.box.c1 - k.box.c0) return false;
       const e = viewExtent(camera, aspect, k.rect.azC);
       const pad = 2 * k.rect.elSpan / k.size[1];
-      return e.elHi + pad <= k.cover.elHi && e.elLo - pad >= k.cover.elLo && e.azLo - pad >= k.cover.azLo && e.azHi + pad <= k.cover.azHi;
+      // At the pole the last texel is clamped. No extra rows can exist above it.
+      const reachesZenith = this.top === Math.PI / 2 && k.box.r1 === k.size[1];
+      return (reachesZenith || e.elHi + pad <= k.cover.elHi)
+        && e.elLo - pad >= k.cover.elLo && e.azLo - pad >= k.cover.azLo && e.azHi + pad <= k.cover.azHi;
     };
     const plan = (show: CacheFramePlan['show'], reason: string): CacheFramePlan => ({ size: this.size, softSize: this.softSize, builds, show, reason });
     const ka = this.keys.find((k) => k.j === a), kb = this.keys.find((k) => k.j === a + 1);

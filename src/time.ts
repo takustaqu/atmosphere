@@ -49,7 +49,9 @@ export function toTimeOfDay(t: TimeInput): number {
 /** Format a 0..24 time of day as `"14:30"` */
 export function formatTod(tod: number): string {
   const t = ((tod % 24) + 24) % 24;
-  const h = Math.floor(t);
-  const m = Math.floor((t - h) * 60);
+  // Wrapping a fractional hour can put an exact minute just below its boundary.
+  const minutes = Math.floor(t * 60 + 1e-9) % 1440;
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
   return `${h}:${m.toString().padStart(2, '0')}`;
 }

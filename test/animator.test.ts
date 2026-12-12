@@ -43,6 +43,19 @@ const CALM = resolveConditions({ time: 6, weather: 'clear' });
 const STORM = resolveConditions({ time: 15, weather: 'thunderstorm', filter: 'sepia' });
 
 describe('StateAnimator', () => {
+  it.each([0, -1])('applies tau=%i immediately even on a zero-duration redraw', tau => {
+    const a = new StateAnimator(STORM, { tau });
+    a.step(CALM, 0);
+    expect(a.current.timeOfDay).toBe(CALM.timeOfDay);
+    expect(a.current.rain).toBe(0);
+    expect(a.current.cloudCover).toBe(CALM.cloudCover);
+    expect(a.current.sunElevation).toBeCloseTo(CALM.sunElevation);
+    a.step(STORM, 0.1);
+    expect(a.current.rain).toBe(STORM.rain);
+    expect(Number.isFinite(a.wind)).toBe(true);
+    expect(Number.isFinite(a.evolution)).toBe(true);
+  });
+
   it('converges on the target when stepped long enough', () => {
     const a = new StateAnimator(CALM);
     for (let i = 0; i < 2000; i++) a.step(STORM, 0.1);

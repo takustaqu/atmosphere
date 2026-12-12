@@ -398,7 +398,7 @@ export class Atmosphere {
   get cloudScale(): number { return this.renderer.cloudScale; }
   set cloudScale(v: number) {
     this.renderer.cloudScale = v;
-    if (this.wantRunning && !this.raf) this.draw(performance.now());
+    this.prepareSettings();
   }
 
   /**
@@ -409,9 +409,13 @@ export class Atmosphere {
   get cumulonimbus(): CumulonimbusMode { return this.renderer.cumulonimbus; }
   set cumulonimbus(v: CumulonimbusMode) {
     this.renderer.cumulonimbus = v;
+    this.prepareSettings();
+  }
+
+  private prepareSettings(): void {
     this.renderer.prepare(this.target, this.cam);
     this.checkSettled();
-    if (this.wantRunning && !this.raf) this.draw(performance.now());
+    this.redrawStill();
   }
 
   /**
@@ -442,7 +446,7 @@ export class Atmosphere {
   get rays(): number { return this.renderer.rays; }
   set rays(v: number) {
     this.renderer.rays = v;
-    if (this.wantRunning && !this.raf) this.draw(performance.now());
+    this.prepareSettings();
   }
 
   /**
@@ -578,9 +582,19 @@ export class Atmosphere {
   }
 
   private applySize(): void {
+    const { canvas } = this;
+    const { width, height } = canvas;
+    const intrinsicWidth = canvas.clientWidth === width;
+    const intrinsicHeight = canvas.clientHeight === height;
     const [w, h] = this.fullSize();
     const g = this.resolution;
     this.renderer.resize(Math.max(1, Math.round(w * g)), Math.max(1, Math.round(h * g)));
+    // An auto-sized canvas follows its drawing buffer. Preserve only dimensions
+    // that actually followed the resize, so responsive CSS keeps working.
+    const followsWidth = intrinsicWidth && width !== canvas.width && canvas.clientWidth === canvas.width;
+    const followsHeight = intrinsicHeight && height !== canvas.height && canvas.clientHeight === canvas.height;
+    if (followsWidth) canvas.style.width = this.fallbackSize[0] + 'px';
+    if (followsHeight) canvas.style.height = this.fallbackSize[1] + 'px';
   }
 
   /** the internal size at the configured resolutionScale, before any adaptive reduction */
@@ -604,6 +618,12 @@ export class Atmosphere {
 
   /** stop the render loop (let the GPU rest). State is preserved */
   stop(): void {
+    this.stopDrawing();
+    // A completed link may be waiting for the tick we just cancelled.
+    this.checkSettled();
+  }
+
+  private stopDrawing(): void {
     this.wantRunning = false;
     this.wantStill = false;
     this.stopLoop();
@@ -705,7 +725,7 @@ export class Atmosphere {
    *   its context.
    */
   dispose(options: { loseContext?: boolean } = {}): void {
-    this.stop();
+    this.stopDrawing();
     this.observer?.disconnect();
     this.observer = null;
     this.viewObserver?.disconnect();

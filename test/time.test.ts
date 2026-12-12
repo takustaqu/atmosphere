@@ -66,6 +66,14 @@ describe('toDate', () => {
 });
 
 describe('formatTod', () => {
+  it('preserves every whole minute and truncates sub-minute fractions', () => {
+    for (let i = 0; i < 1440; i++) {
+      const label = Math.floor(i / 60) + ':' + String(i % 60).padStart(2, '0');
+      expect(formatTod(toTimeOfDay(label))).toBe(label);
+      expect(formatTod((i + 0.99) / 60)).toBe(label);
+    }
+  });
+
   it('formats a fractional hour as a clock reading', () => {
     expect(formatTod(14.5)).toBe('14:30');
     expect(formatTod(0)).toBe('0:00');
