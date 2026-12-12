@@ -37,6 +37,8 @@ jobs:
       # never publish something that does not compile or pass its tests
       - run: pnpm typecheck
       - run: pnpm vitest run
+      - name: Check canvas sizing and shader readiness in Chrome
+        run: pnpm test:e2e --grep 'a still frame|settling'
 
       - run: pnpm build:site
 

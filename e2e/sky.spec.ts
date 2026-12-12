@@ -346,10 +346,19 @@ test.describe('settling', () => {
     const result = await page.evaluate(async () => {
       const canvas = document.querySelector('canvas')!;
       const gl = canvas.getContext('webgl')!;
-      if (!gl.getExtension('KHR_parallel_shader_compile')) return null;
+      // SwiftShader links synchronously. Emulate the completion flag for
+      // this failure-path test so it still exercises the renderer's poll.
+      const parallel = gl.getExtension('KHR_parallel_shader_compile');
+      const completion = 0x91B1;
+      if (!parallel) {
+        const extension = gl.getExtension.bind(gl);
+        gl.getExtension = ((name: string) => name === 'KHR_parallel_shader_compile'
+          ? { COMPLETION_STATUS_KHR: completion } : extension(name)) as typeof gl.getExtension;
+      }
       const get = gl.getProgramParameter.bind(gl);
       let links = 0;
       gl.getProgramParameter = (program, name) => {
+        if (!parallel && name === completion) return true;
         if (name === gl.LINK_STATUS && ++links === 1) return false;
         return get(program, name);
       };
@@ -363,7 +372,6 @@ test.describe('settling', () => {
       sky.dispose({ loseContext: true });
       return { links, events, settled, ready };
     });
-    test.skip(result === null, 'Requires parallel shader compilation');
     expect(result).toEqual({ links: 2, events: [true], settled: true, ready: true });
   });
 
@@ -382,14 +390,17 @@ test.describe('settling', () => {
     await daylightOn(page, 'canvas');
 
     // the sea is a variant of its own, not linked until asked for
-    expect(await page.evaluate(() => { window.sky.set({ ground: 'sea' }); return window.sky.settled; })).toBe(false);
+    const parallel = await page.evaluate(() =>
+      !!document.querySelector('canvas')!.getContext('webgl')!.getExtension('KHR_parallel_shader_compile'));
+    expect(await page.evaluate(() => { window.sky.set({ ground: 'sea' }); return window.sky.settled; })).toBe(!parallel);
     expect(await page.evaluate(() => window.sky.whenSettled())).toBe(true);
-    expect(await said()).toEqual([true, true]);
+    const expected = parallel ? [true, true] : [true];
+    expect(await said()).toEqual(expected);
 
     // and a set() that needs nothing new says nothing
     expect(await page.evaluate(() => { window.sky.set({ time: 14.5 }); return window.sky.settled; })).toBe(true);
     await page.waitForTimeout(500);
-    expect(await said()).toEqual([true, true]);
+    expect(await said()).toEqual(expected);
   });
 
   test('on the renderer: at once under compile: sync, and from prepare() to the link under auto', async ({ page }) => {
@@ -410,7 +421,9 @@ test.describe('settling', () => {
       const syncSea = sync.isSettled(sea);
       sync.dispose({ loseContext: true });
 
-      const auto = new window.AtmosphereRenderer(document.createElement('canvas'));
+      const canvas = document.createElement('canvas');
+      const auto = new window.AtmosphereRenderer(canvas);
+      const parallel = !!canvas.getContext('webgl')!.getExtension('KHR_parallel_shader_compile');
       auto.prepare(fair);
       const autoBefore = auto.isSettled(fair);
       const autoAfter = await until(() => auto.isSettled(fair));
@@ -418,9 +431,9 @@ test.describe('settling', () => {
       const seaBefore = auto.isSettled(sea);
       const seaAfter = await until(() => auto.isSettled(sea));
       auto.dispose({ loseContext: true });
-      return { syncFair, syncSea, autoBefore, autoAfter, seaBefore, seaAfter };
+      return { syncFair, syncSea, autoBefore, autoAfter, seaBefore, seaAfter, parallel };
     });
-    expect(r).toEqual({ syncFair: true, syncSea: true, autoBefore: false, autoAfter: true, seaBefore: false, seaAfter: true });
+    expect(r).toMatchObject({ syncFair: true, syncSea: true, autoBefore: !r.parallel, autoAfter: true, seaBefore: !r.parallel, seaAfter: true });
   });
 
   test('says false where there is no WebGL, as onReady does', async ({ page }) => {
