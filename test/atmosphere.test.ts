@@ -303,6 +303,24 @@ describe('settling', () => {
     await expect(waiting).resolves.toBe(false);
   });
 
+  it('keeps waiters registered by onSettled for the next target', async () => {
+    const onSettled = vi.fn();
+    const { sky, renderer } = mount({ autoStart: false, onSettled });
+    const next = vi.fn();
+    onSettled.mockImplementationOnce(() => {
+      needsNew(renderer);
+      sky.set({ ground: 'sea' });
+      void sky.whenSettled().then(next);
+    });
+    const first = sky.whenSettled();
+    link(renderer);
+    await expect(first).resolves.toBe(true);
+    expect(next).not.toHaveBeenCalled();
+    link(renderer);
+    await Promise.resolve();
+    expect(next).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
   it('says so once the first variant is in and has been drawn', async () => {
     const onSettled = vi.fn();
     const { sky, renderer } = mount({ fps: 60, onSettled });

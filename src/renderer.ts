@@ -348,8 +348,9 @@ export class AtmosphereRenderer {
   private snowRun = 0;
   private snowAt = Number.NaN;
   private snowVel: [number, number, number] = [0, -1, 0];
-  // whether the first drawable variant has been reported through onReady
-  private reported = false;
+  // Last onReady notification for this context. A synchronous renderer can
+  // report success before its first draw discovers a fatal shader failure.
+  private reportedReady: boolean | undefined;
   // variants asked for ahead of need, waiting for the links in flight to land
   // (ensureLater)
   private linkQueue: number[] = [];
@@ -497,7 +498,7 @@ export class AtmosphereRenderer {
    * left linking.
    */
   isSettled(s: AtmosphereState): boolean {
-    if (!this.gl || this.lost || !this.ready) return false;
+    if (!this.ready) return false;
     if (this.fadeBegan > 0 && performance.now() - this.fadeBegan < FIRST_PAINT_FADE_MS) return false;
     let linking = this.linkQueue.length > 0;
     if (!linking) for (const v of this.variants.values()) if (!v.linked && !v.failed) { linking = true; break; }
@@ -639,7 +640,7 @@ export class AtmosphereRenderer {
     this.fadeBegan = 0;
     this.lastFrame = 0;
     this.current = null;
-    this.reported = false;
+    this.reportedReady = undefined;
     this.u = {};
     this.stopPolling();
     // handles from a lost context are dead; the probe and cloud targets are
@@ -668,7 +669,7 @@ export class AtmosphereRenderer {
       alpha: false, antialias: false, depth: false, stencil: false,
       powerPreference: 'low-power',
     });
-    if (!gl) { this.gl = null; this.notifyReady(false); return; }
+    if (!gl) { this.gl = null; this.checkReady(); return; }
     this.gl = gl;
 
     // Assigning an unsupported value is specified to leave the property alone,
@@ -720,7 +721,7 @@ export class AtmosphereRenderer {
     // needs: compiling the bare one first would only delay the right one.
     // Under 'sync' the first render() compiles on the spot, so the renderer
     // is usable the moment the constructor returns, as before
-    if (!this.parallel) this.notifyReady(true);
+    if (!this.parallel) this.checkReady();
     // A renderer driven directly may wait for onReady before its first
     // render(), and then nothing ever says which variant to compile. If a
     // turn passes without a prepare() or a frame, compile the one program
@@ -879,7 +880,7 @@ export class AtmosphereRenderer {
    * and on any later visit, the moment passes first and this never happens.
    */
   private startFirstPaint(): void {
-    if (this.reported || this.firstPaint >= 0 || this.usesSharedProgram) return;
+    if (this.reportedReady || this.firstPaint >= 0 || this.usesSharedProgram) return;
     if (performance.now() - this.linkBegan < FIRST_PAINT_AFTER_MS) return;
     const key = firstPaintKey(this.wanted);
     if (key === this.wanted) return;
@@ -934,11 +935,11 @@ export class AtmosphereRenderer {
       for (const v of this.variants.values()) {
         if (v.linked || v.failed) continue;
         if (gl.getProgramParameter(v.program, parallel.COMPLETION_STATUS_KHR)) {
-          const first = !this.reported;
+          const wasReady = this.reportedReady;
           this.finishLink(v);
           // (the first one to be drawn is onReady's to tell; any other that
           // lands in the same turn, before or after it, is onLinked's)
-          if (!(first && this.reported)) finished = true;
+          if (wasReady === this.reportedReady) finished = true;
         } else pending = true;
       }
       if (pending) this.poll = setTimeout(step, POLL_MS);
@@ -951,7 +952,7 @@ export class AtmosphereRenderer {
           if (v && !v.linked && !v.failed) break;
         }
       }
-      if (finished && this.reported && this.gl) this.opts.onLinked?.();
+      if (finished && this.reportedReady && this.gl) this.opts.onLinked?.();
     };
     // a turn of the event loop before the first ask, so the caller gets to
     // finish constructing and paint its fallback first
@@ -1079,7 +1080,7 @@ export class AtmosphereRenderer {
     gl.uniform1i(v.u.u_flow2?.location ?? null, 6);
     gl.uniform1i(v.u.u_morph?.location ?? null, 7);
     v.linked = true;
-    if (!this.reported && this.ready) this.notifyReady(true);
+    this.checkReady();
   }
 
   /**
@@ -1089,10 +1090,10 @@ export class AtmosphereRenderer {
    */
   private onVariantFailed(v: Variant): void {
     if (v.key !== 0) {
-      if (v.key === this.wanted && !this.reported) {
+      if (v.key === this.wanted && !this.reportedReady) {
         this.ensure(0);
         // The fallback may already have linked while this variant was pending.
-        if (!this.reported && this.ready) this.notifyReady(true);
+        this.checkReady();
       }
       return;
     }
@@ -1109,11 +1110,13 @@ export class AtmosphereRenderer {
     this.noiseQ = null;
     this.turrets = null;
     this.gl = null;
-    this.notifyReady(false);
+    this.checkReady();
   }
 
-  private notifyReady(available: boolean): void {
-    if (available) this.reported = true;
+  private checkReady(): void {
+    const available = this.available;
+    if (this.reportedReady === available || (available && !this.ready)) return;
+    this.reportedReady = available;
     this.opts.onReady?.(available);
   }
 

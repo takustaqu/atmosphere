@@ -364,18 +364,19 @@ export class Atmosphere {
     if (now === this.settledSaid || (now && !fromFrame && this.raf)) return;
     this.settledSaid = now;
     if (!now) return;
+    this.resolveWaiters(true);
     this.opts.onSettled?.(true);
-    this.resolveSettled(true);
   }
 
   /** the sky will never settle: say so, once, and let go of the waiters */
   private unsettle(): void {
     this.settledSaid = false;
+    this.resolveWaiters(false);
     this.opts.onSettled?.(false);
-    this.resolveSettled(false);
   }
 
-  private resolveSettled(settled: boolean): void {
+  private resolveWaiters(settled: boolean): void {
+    // A callback can set another target and register its own waiters.
     const waiters = this.settledWaiters;
     this.settledWaiters = [];
     for (const w of waiters) w(settled);
@@ -734,6 +735,6 @@ export class Atmosphere {
     this.motionQuery = null;
     this.renderer.dispose(options);
     this.settledSaid = false;
-    this.resolveSettled(false);
+    this.resolveWaiters(false);
   }
 }
