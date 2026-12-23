@@ -8,6 +8,7 @@ declare global {
     Atmosphere: typeof Atmosphere;
     AtmosphereRenderer: typeof AtmosphereRenderer;
     resolveConditions: typeof resolveConditions;
+    emulateParallelLinks(gl: WebGLRenderingContext): void;
     renderSky(id: string, props: AtmosphereCanvasProps): void;
     sky: Atmosphere;
   }
@@ -447,6 +448,130 @@ test.describe('settling', () => {
     });
     expect(r).toEqual({ ready: [false], said: [false], settled: false, when: false });
   });
+
+  test('does not take a context lost during a link for a shader that failed', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const wait = (ms: number) => new Promise(done => setTimeout(done, ms));
+      const canvas = document.querySelector('canvas')!;
+      const said: boolean[] = [];
+      window.emulateParallelLinks(canvas.getContext('webgl')!);
+      const r = new window.AtmosphereRenderer(canvas, { onReady: ok => said.push(ok) });
+      r.resize(320, 200);
+      const gl = canvas.getContext('webgl')!;
+      const ext = gl.getExtension('WEBGL_lose_context');
+      const s = window.resolveConditions({ time: 14, weather: 'fair' });
+      r.render(100, s, undefined, 41.7, 7.3);
+      if (!ext) { r.dispose(); return null; }
+      // A lost context says every link has completed and none succeeded, and
+      // says so before its event arrives: hold it in between the two
+      const query = gl.getProgramParameter.bind(gl);
+      gl.isContextLost = () => true;
+      gl.getProgramParameter = (p: WebGLProgram, what: number) => (what === gl.LINK_STATUS ? null : what === 0x91b1 ? true : query(p, what));
+      await wait(100);
+      // (and one asked for a program it does not have yet)
+      r.render(100, window.resolveConditions({ time: 14, weather: 'snow' }), undefined, 41.7, 7.3);
+      await wait(50);
+      const during = [...said];
+      Reflect.deleteProperty(gl, 'isContextLost');
+      gl.getProgramParameter = query;
+      const lost = new Promise<void>(done => canvas.addEventListener('webglcontextlost', () => done(), { once: true }));
+      ext.loseContext();
+      await lost;
+      await wait(0);
+      const restored = new Promise<void>(done => canvas.addEventListener('webglcontextrestored', () => done(), { once: true }));
+      ext.restoreContext();
+      await restored;
+      for (let i = 0; i < 1000 && said.length === 0; i++) {
+        r.render(100, s, undefined, 41.7, 7.3);
+        await wait(30);
+      }
+      r.dispose({ loseContext: true });
+      return { during, said };
+    });
+    test.skip(result === null, 'WEBGL_lose_context unavailable');
+    expect(result).toEqual({ during: [], said: [true] });
+    expect(errors.filter(e => e.includes('atmosphere'))).toEqual([]);
+  });
+
+  test('says false on a canvas whose context is already lost, and draws once it is back', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas')!;
+      const gl = canvas.getContext('webgl')!;
+      const ext = gl.getExtension('WEBGL_lose_context');
+      if (!ext) return null;
+      // (a context is only restored if someone kept its loss from being final)
+      canvas.addEventListener('webglcontextlost', e => e.preventDefault(), { once: true });
+      const lost = new Promise<void>(done => canvas.addEventListener('webglcontextlost', () => done(), { once: true }));
+      ext.loseContext();
+      await lost;
+      await new Promise(done => setTimeout(done, 0));
+      const said: boolean[] = [];
+      let links = 0;
+      const link = gl.linkProgram.bind(gl);
+      gl.linkProgram = p => { links++; link(p); };
+      const sky = new window.Atmosphere(canvas, { time: 14, weather: 'clear', onReady: ok => said.push(ok) });
+      await new Promise(done => setTimeout(done, 200));
+      const during = { said: [...said], ready: sky.ready, settled: sky.settled };
+      ext.restoreContext();
+      const settled = await sky.whenSettled();
+      await new Promise(done => setTimeout(done, 300));
+      sky.dispose({ loseContext: true });
+      return { during, said, settled, links };
+    });
+    test.skip(result === null, 'WEBGL_lose_context unavailable');
+    expect(result).toEqual({ during: { said: [false], ready: false, settled: false }, said: [false, true], settled: true, links: 1 });
+  });
+
+  test("is drawn by a sky's own program while the one every weather shares is still linking", async ({ page }) => {
+    // (the shared program alone takes 14–45 s to link under Direct3D)
+    test.setTimeout(150_000);
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas')!;
+      const gl = canvas.getContext('webgl')!;
+      window.emulateParallelLinks(gl);
+      // the shared program, which is the first asked for, is made to take its time
+      const programs: WebGLProgram[] = [];
+      const link = gl.linkProgram.bind(gl), query = gl.getProgramParameter.bind(gl);
+      let held = true;
+      gl.linkProgram = p => { programs.push(p); link(p); };
+      gl.getProgramParameter = (p, what) => (what === 0x91b1 && held && p === programs[0] ? false : query(p, what));
+      const said: boolean[] = [];
+      const r = new window.AtmosphereRenderer(canvas, { variants: 'shared', onReady: ok => said.push(ok) });
+      r.resize(320, 200);
+      const s = window.resolveConditions({ time: 14, weather: 'overcast' });
+      const shot = () => {
+        r.render(100, s, undefined, 41.7, 7.3);
+        const data = new Uint8Array(320 * 200 * 4);
+        gl.readPixels(0, 0, 320, 200, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        return data;
+      };
+      const until = async (done: () => boolean) => {
+        for (let i = 0; i < 5000 && !done(); i++) { r.render(100, s, undefined, 41.7, 7.3); await new Promise(go => setTimeout(go, 20)); }
+      };
+      await until(() => r.ready);
+      const early = { said: [...said], programs: programs.length, settled: r.isSettled(s) };
+      shot();
+      const own = shot();
+      held = false;
+      await until(() => r.isSettled(s));
+      shot();
+      const shared = shot();
+      let max = 0;
+      own.forEach((v, i) => { max = Math.max(max, Math.abs(v - shared[i])); });
+      const out = { early, said, settled: r.isSettled(s), programs: programs.length, max, error: gl.getError() };
+      r.dispose({ loseContext: true });
+      return out;
+    });
+    expect(result.early).toEqual({ said: [true], programs: 2, settled: false });
+    expect(result).toMatchObject({ said: [true], settled: true, programs: 2, error: 0 });
+    // (the finished picture from the start: two programs, so a level or two of rounding)
+    expect(result.max).toBeLessThanOrEqual(2);
+  });
 });
 
 test.describe('render state reuse', () => {
@@ -520,6 +645,9 @@ test.describe('render state reuse', () => {
         gl.readPixels(0, 0, 320, 200, gl.RGBA, gl.UNSIGNED_BYTE, data);
         return data;
       };
+      // (a Radeon under Direct3D draws the first frame of a program it has
+      // just compiled a level out in a channel or two: not the one to compare)
+      draw();
       const before = draw();
       const lost = new Promise<void>(done => canvas.addEventListener('webglcontextlost', () => done(), { once: true }));
       ext.loseContext();
@@ -530,6 +658,7 @@ test.describe('render state reuse', () => {
       const restored = new Promise<void>(done => canvas.addEventListener('webglcontextrestored', () => done(), { once: true }));
       ext.restoreContext();
       await restored;
+      draw();
       const after = draw();
       let max = 0;
       before.forEach((v, i) => { max = Math.max(max, Math.abs(v - after[i])); });
@@ -539,5 +668,93 @@ test.describe('render state reuse', () => {
     });
     test.skip(result === null, 'WEBGL_lose_context unavailable');
     expect(result).toEqual({ max: 0, error: 0 });
+  });
+});
+
+test.describe('the sky cache', () => {
+  test("draws one picture whichever way its keyframes' motion is written", async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(() => {
+      const s = window.resolveConditions({ time: 14, weather: 'fair' });
+      const camera = { yaw: Math.PI, pitch: 0.45, fov: 0.86 };
+      const shoot = (motion: 'targets' | 'passes') => {
+        const canvas = document.body.appendChild(document.createElement('canvas'));
+        const r = new window.AtmosphereRenderer(canvas, { compile: 'sync', skyCache: { motion, frames: 6 } });
+        r.resize(320, 200);
+        const gl = canvas.getContext('webgl')!;
+        // long enough for keyframes to have been built, moved on and mixed
+        for (let i = 0; i < 40; i++) r.render(100 + i / 60, s, camera, 41.7 + i * 0.01, 7.3 + i * 0.002);
+        const data = new Uint8Array(canvas.width * canvas.height * 4);
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        const stats = r.takeSkyCacheStats();
+        const out = { data, cached: r.skyCache, from: stats?.reason, error: gl.getError() };
+        r.dispose({ loseContext: true });
+        return out;
+      };
+      const a = shoot('targets'), b = shoot('passes');
+      let max = 0, blue = 0, red = 0;
+      a.data.forEach((v, i) => {
+        max = Math.max(max, Math.abs(v - b.data[i]));
+        if (i % 4 === 0) red += v;
+        if (i % 4 === 2) blue += v;
+      });
+      return { max, sky: blue > red, cached: [a.cached, b.cached], from: [a.from, b.from], errors: [a.error, b.error] };
+    });
+    test.skip(!result.cached[0] || !result.cached[1], 'no half-float targets, or no second one, to cache the sky in');
+    expect(result.errors).toEqual([0, 0]);
+    // (drawn from the keyframes, and not directly with the cache's programs refused)
+    expect(result.from).toEqual(['ok', 'ok']);
+    expect(result.sky).toBe(true);
+    // (two programs, so not to the bit on every compiler; without its motion this sky is 13 levels out)
+    expect(result.max).toBeLessThanOrEqual(2);
+  });
+
+  test('is drawn the same after each program has been drawn once for the disk cache', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const s = window.resolveConditions({ time: 14, weather: 'fair' });
+      const camera = { yaw: Math.PI, pitch: 0.45, fov: 0.86 };
+      const proto = WebGLRenderingContext.prototype;
+      const { getParameter, getExtension, getProgramParameter, linkProgram, vertexAttribPointer } = proto;
+      const shoot = async (persists: boolean) => {
+        let links = 0, bytes = 0;
+        if (persists) {
+          // Chrome on Windows, as the renderer knows it, wherever this runs
+          proto.getParameter = function (what) { return what === 0x9246 ? 'ANGLE (Test, Direct3D11)' : what === this.VERSION ? 'WebGL 1.0 (OpenGL ES 2.0 Chromium)' : what === this.RENDERER ? 'WebKit WebGL' : getParameter.call(this, what); };
+          proto.getExtension = function (this: WebGLRenderingContext, name: string) {
+            return getExtension.call(this, name as 'WEBGL_multi_draw') ?? (name === 'WEBGL_debug_renderer_info' ? { UNMASKED_RENDERER_WEBGL: 0x9246 }
+              : name === 'KHR_parallel_shader_compile' ? { COMPLETION_STATUS_KHR: 0x91b1 } : null);
+          } as typeof getExtension;
+          proto.getProgramParameter = function (p, what) { return getProgramParameter.call(this, p, what) ?? (what === 0x91b1 ? true : null); };
+          proto.linkProgram = function (p) { links++; linkProgram.call(this, p); };
+          proto.vertexAttribPointer = function (...a) { if (a[2] === this.BYTE) bytes++; vertexAttribPointer.apply(this, a); };
+        }
+        const canvas = document.body.appendChild(document.createElement('canvas'));
+        const r = new window.AtmosphereRenderer(canvas, { compile: persists ? 'auto' : 'sync', skyCache: { motion: 'passes', frames: 6 } });
+        r.resize(320, 200);
+        r.prepare(s, camera);
+        for (let i = 0; i < 1500 && !r.isSettled(s); i++) await new Promise(go => setTimeout(go, 20));
+        const gl = canvas.getContext('webgl')!;
+        const frame = () => new Promise(go => requestAnimationFrame(go));
+        for (let i = 0; i < 60; i++) { r.render(100 + i / 60, s, camera, 41.7 + i * 0.01, 7.3 + i * 0.002); if (i % 4 === 0) await frame(); }
+        r.render(101, s, camera, 42.3, 7.42);
+        const data = new Uint8Array(canvas.width * canvas.height * 4);
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        const out = { data, cached: r.skyCache, from: r.takeSkyCacheStats()?.reason, error: gl.getError(), links, bytes };
+        r.dispose({ loseContext: true });
+        Object.assign(proto, { getParameter, getExtension, getProgramParameter, linkProgram, vertexAttribPointer });
+        return out;
+      };
+      const plain = await shoot(false), stored = await shoot(true);
+      let max = 0;
+      plain.data.forEach((v, i) => { max = Math.max(max, Math.abs(v - stored.data[i])); });
+      return { max, cached: plain.cached && stored.cached, from: [plain.from, stored.from], errors: [plain.error, stored.error], links: stored.links, bytes: stored.bytes };
+    });
+    test.skip(!result.cached, 'no half-float targets to cache the sky in');
+    expect(result.errors).toEqual([0, 0]);
+    expect(result.from).toEqual(['ok', 'ok']);
+    expect(result.links).toBeGreaterThan(4);
+    expect(result.bytes).toBe(result.links);
+    expect(result.max).toBeLessThanOrEqual(2);
   });
 });

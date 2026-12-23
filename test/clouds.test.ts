@@ -106,17 +106,27 @@ describe('defaultCloudMix', () => {
   });
 
   it('leaves no layer at an amount too small to show', () => {
-    // each of these was a layer drawn in full for nothing: see ALOFT_GONE, CUMULUS_SHOWS
+    // each of these was a layer drawn in full for nothing: see ALOFT_GONE, CUMULUS_SHOWS, STRATUS_SHOWS
     const overcast = defaultCloudMix(0.82, 0, 0, 0.027);
     expect(overcast.cirrus).toBe(0);
     expect(overcast.cirrostratus).toBe(0);
     expect(overcast.cirrocumulus).toBe(0);
     expect(overcast.cumulus).toBe(0);
+    expect(overcast.stratus).toBe(0);
     for (let c = 0; c <= 1; c += 0.001) {
       const mix = defaultCloudMix(c, 0, 0, 0);
       if (mix.cumulus > 0) expect(mix.cumulus).toBeGreaterThanOrEqual(0.025);
       if (c > 0.6 && mix.cirrus > 0) expect(mix.cirrus).toBeGreaterThan(0.012);
     }
+  });
+
+  it('keeps a stratus that shows, and one that is the heaviest deck there is', () => {
+    expect(defaultCloudMix(0.75, 0, 0, 0.92).stratus).toBeGreaterThan(0.3);
+    // just into the ramp, before the altostratus comes in at 0.55
+    const thin = defaultCloudMix(0.54, 0, 0, 0.9);
+    expect(thin.altostratus).toBe(0);
+    expect(thin.stratus).toBeGreaterThan(0);
+    expect(thin.stratus).toBeLessThan(0.03);
   });
 
   it('keeps the high clouds and the cumulus a deck still shows', () => {

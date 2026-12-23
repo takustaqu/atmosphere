@@ -135,7 +135,17 @@ function goTo(i: number): void {
   }, FADE_MS);
 }
 
+// The first visit on Windows compiles the hero's one program for some twenty
+// seconds, and until then the scene it opened on is drawn by a program of its
+// own, which knows nothing of the next scene's sea or snow: stay on it, but
+// not for good, should it never land
+const WAIT_UNTIL = performance.now() + 60_000;
+
 function step(): void {
+  if (sky.available && !sky.settled && performance.now() < WAIT_UNTIL) {
+    timer = window.setTimeout(step, 500);
+    return;
+  }
   goTo(at + 1);
 }
 

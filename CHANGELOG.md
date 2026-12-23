@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Measured on a Radeon 8060S, Chrome 159, Direct3D 11.
+
+- Later visits in Chrome and Edge on Windows start at once. The browser did not keep a shader compiled in the background on disk, so the first visit after every restart paid the whole compile again: a fair sky's first frame now takes 0.05 s there instead of 2.6 s, and a summer thunderhead settles in 0.1 s instead of 22 s.
+- With `variants: 'shared'`, the sky the page opens on is drawn by a small program of its own while the shared one compiles: a first frame within a few seconds instead of 14 s or more on a first visit on Windows. The landing page stays on its first scene until then.
+- Shorter first compiles: a thunderstorm's own program by about a quarter on Windows, and by 7–13% those of clear, night, overcast and snowy skies.
+- An overcast is drawn about 9% faster: the default mix no longer asks for a stratus too thin to see.
+- The experimental sky cache no longer freezes the page for 3–17 s on its first frame on Windows. It writes the keyframes' motion in a second pass there, for about a quarter more GPU time in a cached frame; `skyCache.motion` takes `'targets'` or `'passes'` to choose. It also works without `WEBGL_draw_buffers` now.
+- A WebGL context lost while a shader compiles is no longer reported as a failed shader, a renderer made on a canvas whose context is already lost says so and draws once it is restored, and a restored renderer no longer compiles a program it does not need.
+
 ## 0.15.1 — 2026-12-12
 
 - Kept intrinsically sized canvases from shrinking on every resize and preserved responsive CSS sizing.

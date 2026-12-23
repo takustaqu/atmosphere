@@ -166,6 +166,15 @@ const ALOFT_GONE = 0.02;
 const CUMULUS_SHOWS = 0.025;
 
 /**
+ * The least stratus the default mix asks for beside a heavier deck. It comes
+ * with the haze, and an ordinary overcast's trace of haze asked for 0.022 of
+ * it: a layer drawn in full for an opacity of a sixtieth, which moved no pixel
+ * by more than two levels of 255 (at nine hours, from twenty views) and took
+ * some 9% of the frame.
+ */
+const STRATUS_SHOWS = 0.03;
+
+/**
  * Build a plausible cloud-genus mix from cloud cover, precipitation,
  * convection and haze when no genera were specified.
  *
@@ -194,16 +203,21 @@ export function defaultCloudMix(
   // Cumulus covers about its amount less a fifth of the sky (0.6 → 40%,
   // 1 → 80%), so it follows the cover rather than reaching its ceiling
   // by 0.35 — where a sky reported a third cloudy came out nine tenths
+  const nimbostratus = wet * ramp(c, 0.50, 0.85);
+  const altostratus = ramp(c, 0.55, 0.90) * 0.85 * dry;
+  // (kept where it is the heaviest deck there is: the light leaking in under
+  // the cloud base goes by that one)
+  const stratus = ramp(c, 0.50, 0.90) * haze * 0.90;
   const cumulus = ramp(c, 0.02, 0.10) * Math.min(1, 0.22 + c * 0.95) * stillLumpy * dry;
 
   return {
     cirrus:        ramp(c, 0.02, 0.45) * 0.70 * visibleAloft,
     cirrostratus:  ramp(c, 0.10, 0.45) * 0.45 * visibleAloft,
     cirrocumulus:  ramp(c, 0.14, 0.40) * 0.35 * visibleAloft * dry,
-    altostratus:   ramp(c, 0.55, 0.90) * 0.85 * dry,
+    altostratus,
     altocumulus:   ramp(c, 0.22, 0.55) * 0.70 * (1 - ramp(c, 0.70, 0.95)) * dry,
-    nimbostratus:  wet * ramp(c, 0.50, 0.85),
-    stratus:       ramp(c, 0.50, 0.90) * haze * 0.90,
+    nimbostratus,
+    stratus:       stratus < STRATUS_SHOWS && stratus < Math.max(altostratus, nimbostratus) ? 0 : stratus,
     stratocumulus: ramp(c, 0.30, 0.75) * 0.85 * (1 - wet * 0.7),
     cumulus:       cumulus < CUMULUS_SHOWS ? 0 : cumulus,
     // Cap convection by cloud cover. Cumulonimbus is itself a cloud, so a

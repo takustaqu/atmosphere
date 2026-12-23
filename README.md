@@ -792,10 +792,12 @@ clouds.
 It holds three half-float maps, each with a map of its motion beside it, and
 the soft map: 115–285 MB at 1080p (the default `'view'` window round the
 camera), 270–650 MB for `region: 'panorama'`; `motion: false` mixes
-the keyframes as they stand, a crossfade plain to see, at half that. Without
-half-float targets, without `WEBGL_draw_buffers` (unless `motion: false` asked
-to do without it) or without the memory, every frame is drawn directly, and
-`sky.skyCache` reads false.
+the keyframes as they stand, a crossfade plain to see, at half that. The motion
+is written beside the colors through `WEBGL_draw_buffers` (`motion: 'targets'`),
+or under Direct3D in a second pass (`motion: 'passes'`), which costs more GPU time
+but spares the page a freeze of seconds there while the driver compiles for two
+targets; `true`, the default, picks between them. Without half-float targets or the
+memory, every frame is drawn directly, and `sky.skyCache` reads false.
 
 ```ts
 new Atmosphere(canvas, { skyCache: true });
@@ -944,9 +946,10 @@ How long that takes is mostly a browser and driver question. On Windows, WebGL
 runs through ANGLE's Direct3D backend, whose compiler inlines and unrolls a
 shader this size into something very large; a first visit costs a few seconds
 there, and near nothing on macOS. A sky with a cumulonimbus in it takes tens of
-seconds, though the rest of that sky appears within a few. Every visit after
-that is instant on any platform — browsers keep compiled shaders in an on-disk
-cache.
+seconds, though the rest of that sky appears within a few. Later visits are
+instant: browsers keep compiled shaders in an on-disk cache. (Chrome and Edge on
+Windows do not store a shader compiled off the main thread by themselves; the
+renderer sees to it that they do.)
 
 Pass `compile: 'sync'` to `AtmosphereRenderer` to block until the program is
 linked instead. That is what `renderCubeFaces` does, because a bake has no
@@ -971,7 +974,7 @@ rather than the picture blanking. `set()` starts that compile ahead of the
 transition. Pass `variants: false` to compile everything into one program
 instead; `examples/bench/` measures the two against each other.
 
-For a rotation of weather presets, `variants: 'shared'` shares the cloud, rain, snow and lighting code. The landing page uses it to switch its eight scenes without linking new programs. Changing optional effects such as aurora or contrails can still require a new program.
+For a rotation of weather presets, `variants: 'shared'` shares the cloud, rain, snow and lighting code. The landing page uses it to switch its eight scenes without linking new programs. Changing optional effects such as aurora or contrails can still require a new program. Where that one program takes long to link (a first visit on Windows, some 20 seconds), the sky the page opens on is drawn meanwhile by a small program of its own.
 
 `ready` turns true as soon as anything can draw, a stand-in included. To know
 when the sky is drawn by its own variants, with every feature it was asked for

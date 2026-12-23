@@ -21,6 +21,7 @@ const { values } = parseArgs({ options: {
   compile: { type: 'string', default: 'auto' },
   control: { type: 'boolean', default: false },
   hero: { type: 'boolean', default: false },
+  angle: { type: 'string', default: process.platform === 'win32' ? 'd3d11' : 'metal' },
 } });
 const root = fileURLToPath(new URL('..', import.meta.url));
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
@@ -42,7 +43,7 @@ async function bundle(name, baseline) {
     format: 'iife', globalName: name, target: 'es2022',
     plugins: baseline ? [{ name: 'git-baseline', setup(b) {
       b.onLoad({ filter: /\.ts$/ }, ({ path }) => ({
-        contents: git('show', `${revision}:${relative(root, path)}`), loader: 'ts',
+        contents: git('show', `${revision}:${relative(root, path).replaceAll('\\', '/')}`), loader: 'ts',
         resolveDir: resolve(path, '..'),
       }));
     } }] : [],
@@ -80,7 +81,7 @@ const chosen = values.scenes ? suite.filter(s => values.scenes.split(',').includ
 if (!chosen.length) throw new Error('No scenes selected');
 
 const browser = await chromium.launch({ channel: 'chrome', args: [
-  '--use-angle=metal', '--ignore-gpu-blocklist', '--enable-webgl',
+  `--use-angle=${values.angle}`, '--ignore-gpu-blocklist', '--enable-webgl',
 ] });
 const report = {
   revision, candidateBundleSha256: createHash('sha256').update(after).digest('hex'),

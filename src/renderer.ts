@@ -111,6 +111,22 @@ function hasCloudStack(c: CloudMix): boolean {
 }
 
 /**
+ * What draws for this context, where the renderer goes about something
+ * differently for it: whether the drawing goes through Direct3D (ANGLE, on
+ * Windows), and whether the browser is Chromium (persist()). Chromium names
+ * itself in VERSION. The backend is in the renderer's name, which Chromium and
+ * Safari give only through an extension and Firefox gives plainly (it warns
+ * when the extension is asked for, so there it is not). Where the name is
+ * withheld the answer is no, and everything is done the ordinary way.
+ */
+export function backend(gl: Pick<WebGLRenderingContext, 'getParameter' | 'getExtension' | 'VERSION' | 'RENDERER'>): { chromium: boolean; direct3d: boolean } {
+  const plain = String(gl.getParameter(gl.RENDERER));
+  const info = plain === 'WebKit WebGL' ? gl.getExtension('WEBGL_debug_renderer_info') : null;
+  const name = info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : plain;
+  return { chromium: /Chromium/.test(String(gl.getParameter(gl.VERSION))), direct3d: /Direct3D/.test(name) };
+}
+
+/**
  * How often to ask the driver whether the program has finished linking.
  *
  * Each ask is a cheap flag read, so this is only about how promptly the sky
@@ -118,6 +134,9 @@ function hasCloudStack(c: CloudMix): boolean {
  * compile that runs for seconds.
  */
 const POLL_MS = 16;
+
+/** how long a renderer waits to be told what to draw before it compiles the program that draws anything (init) */
+const UNASKED_AFTER_MS = 100;
 
 /** how long the first link may run before a towering sky is given a first paint */
 const FIRST_PAINT_AFTER_MS = 400;
@@ -137,7 +156,7 @@ const UNIFORM_NAMES = [
   'u_lighthouse', 'u_lamp0', 'u_lamp1', 'u_bank0', 'u_bank1',
   'u_sea', 'u_aurora', 'u_contrails', 'u_rays', 'u_sunset', 'u_sunLook',
   'u_cloudMode', 'u_clouds', 'u_xfade', 'u_parhelia',
-  'u_map0', 'u_map1', 'u_mapStep', 'u_mapMix', 'u_clouds2',
+  'u_map0', 'u_map1', 'u_mapStep', 'u_mapMix', 'u_clouds2', 'u_cachePass',
   'u_flow', 'u_flow2', 'u_box0', 'u_box1', 'u_mapWind', 'u_mapTexels', 'u_evoPerWind', 'u_morph',
 ] as const;
 
@@ -281,10 +300,9 @@ export interface RendererOptions {
    * and hands over to the keyframes as they come whole. The first frame of
    * all, a still sky, a view that wants more texels than the budget allows (a
    * narrow fov) and the 'auto' tower's crossfade band are drawn directly.
-   * Needs half-float render targets, as cloudScale does, and a second target
-   * for the keyframes' motion, and every frame is drawn directly without them
-   * (see {@link AtmosphereRenderer.skyCache}); while it is on, cloudScale is
-   * not used.
+   * Needs half-float render targets, as cloudScale does, and every frame is
+   * drawn directly without them (see {@link AtmosphereRenderer.skyCache});
+   * while it is on, cloudScale is not used.
    */
   skyCache?: boolean | SkyCacheOptions;
   /**
@@ -342,6 +360,11 @@ export class AtmosphereRenderer {
   private variants = new Map<number, Variant>();
   private current: Variant | null = null;
   private wanted = 0;
+  // and, where one program serves every state ('shared'), the key that state
+  // would have had to itself (ownKey); -1 before any state is known
+  private wantedOwn = -1;
+  // what prepare() was last given, to begin again from when a lost context is restored
+  private prepared: [AtmosphereState, Camera?] | null = null;
   private frame = 0;
   // how far the snow has come along its way, integrated along snowVelocity;
   // the clock it was at; and how fast it is coming now
@@ -365,6 +388,14 @@ export class AtmosphereRenderer {
   private parallel: { COMPLETION_STATUS_KHR: number } | null = null;
   private explicitLod = false;
   private buffer: WebGLBuffer | null = null;
+  // persist()'s: whether this browser needs it, its 1×1 target, and the
+  // triangle again as bytes
+  private persists = false;
+  // whether the context draws through Direct3D (the shader's source depends on it)
+  private direct3d = false;
+  private persistFbo: WebGLFramebuffer | null = null;
+  private persistRb: WebGLRenderbuffer | null = null;
+  private persistBuffer: WebGLBuffer | null = null;
   private noise: WebGLTexture | null = null;
   // the lattice again, each texel's square of four in rgba: unit 2, for vnoiseHQ
   private noiseQ: WebGLTexture | null = null;
@@ -405,11 +436,15 @@ export class AtmosphereRenderer {
   private skyState: (AtmosphereState | null)[] = [null, null, null, null];
   private skyPrev: AtmosphereState | null = null;
   private skyPrevClock = 0;
-  // each slot's motion, its second target (null: no motion compensation),
-  // and the extension that draws both at once, asked for when the context
-  // is made (the build's source depends on it)
+  // each slot's motion (null: no motion compensation), and the extension
+  // that draws it with the colors at once, where that is how it is written
   private skyFlow: (WebGLTexture | null)[] = [null, null, null, null];
   private skyDraw: WEBGL_draw_buffers | null = null;
+  // how a keyframe's motion is written (SkyCacheOptions.motion): as its
+  // second target (skyDraw), or as a second pass into skyFlowFbo; null
+  // without motion
+  private skyMotion: 'targets' | 'passes' | null = null;
+  private skyFlowFbo: (WebGLFramebuffer | null)[] = [null, null, null, null];
   // each slot's morph from the keyframe before it (MORPH_FRAG), a quarter
   // the size each way, and the program that finds it
   private skyMorph: (WebGLTexture | null)[] = [null, null, null, null];
@@ -440,8 +475,15 @@ export class AtmosphereRenderer {
   private poll: ReturnType<typeof setTimeout> | 0 = 0;
   // kept so dispose() can detach them. A disposed renderer that still listens
   // would re-init on a context restore and steal the live renderer's program
-  private readonly onLost = (e: Event) => { e.preventDefault(); this.lost = true; };
-  private readonly onRestored = () => { this.lost = false; this.init(); };
+  // (and nothing is asked of a lost context: see contextGone)
+  private readonly onLost = (e: Event) => { e.preventDefault(); this.lost = true; this.stopPolling(); };
+  private readonly onRestored = () => {
+    this.lost = false;
+    this.init();
+    // (what was last prepared for starts at once: the first frame may be a
+    // while off, in a tab in the background)
+    if (this.prepared) this.prepare(...this.prepared);
+  };
 
   constructor(canvas: HTMLCanvasElement, options: RendererOptions = {}) {
     this.canvas = canvas;
@@ -535,8 +577,8 @@ export class AtmosphereRenderer {
   /**
    * Whether the sky cache is in effect: false without
    * {@link RendererOptions.skyCache}, and where the device cannot do it (no
-   * half-float targets, or no second target for its motion, or no memory for
-   * its maps), which is found out when the context is made or, for the last, on
+   * half-float targets, or no second target where `motion: 'targets'` asked for
+   * one, or no memory for its maps), which is found out when the context is made or, for the last, on
    * the first frame it builds. Every frame is then drawn directly.
    */
   get skyCache(): boolean {
@@ -636,6 +678,7 @@ export class AtmosphereRenderer {
     this.variants = new Map();
     this.linkQueue = [];
     this.firstPaint = -1;
+    this.wantedOwn = -1;
     this.linkBegan = 0;
     this.fadeBegan = 0;
     this.lastFrame = 0;
@@ -645,6 +688,9 @@ export class AtmosphereRenderer {
     this.stopPolling();
     // handles from a lost context are dead; the probe and cloud targets are
     // rebuilt on demand, and the new context is asked about half floats again
+    this.persistFbo = null;
+    this.persistRb = null;
+    this.persistBuffer = null;
     this.probeFbo = null;
     this.probeTex = null;
     this.probeSize = [0, 0];
@@ -655,6 +701,7 @@ export class AtmosphereRenderer {
     this.skyTex = [null, null, null, null];
     this.skyFbo = [null, null, null, null];
     this.skyFlow = [null, null, null, null];
+    this.skyFlowFbo = [null, null, null, null];
     this.skyMorph = [null, null, null, null];
     this.skyMorphFbo = [null, null, null, null];
     this.morph = null;
@@ -671,6 +718,15 @@ export class AtmosphereRenderer {
     });
     if (!gl) { this.gl = null; this.checkReady(); return; }
     this.gl = gl;
+    // (a canvas may come with its context already lost, its event long gone:
+    // one a renderer disposed of with loseContext, or a driver reset before
+    // the listeners were on. Nothing draws, and says so, until a restore)
+    if (gl.isContextLost()) {
+      this.lost = true;
+      this.reportedReady = false;
+      this.opts.onReady?.(false);
+      return;
+    }
 
     // Assigning an unsupported value is specified to leave the property alone,
     // so read it back rather than trusting the write. init() also runs on
@@ -682,16 +738,23 @@ export class AtmosphereRenderer {
     }
 
     this.explicitLod = gl.getExtension('EXT_shader_texture_lod') !== null;
-    // the sky cache's keyframes carry their motion in a second target, one draw
-    // filling two (see cacheFetch). Where that is not to be had — nor the half
-    // floats it draws into, nor the eight texture units its composite reads —
-    // there is no cache to speak of: mixed as they stand, the keyframes are a
-    // crossfade plain to see, so unless that is what was asked for (motion:
-    // false) every frame is drawn directly
-    this.skyDraw = this.sky?.motion ? gl.getExtension('WEBGL_draw_buffers') : null;
+    const { chromium, direct3d } = backend(gl);
+    // The sky cache's keyframes carry their motion (see cacheFetch), written
+    // with their colors by one draw into two targets, or by a second draw into
+    // a texture of its own. Direct3D gets the second: ANGLE compiles a
+    // program's pixel shader for one target when it links, and for two at the
+    // first draw into two, the same seconds of compile again, on the thread
+    // every page's drawing goes through. So does a context that cannot draw
+    // into two, unless it was asked to by name: then, as where the half floats
+    // or the eight texture units the composite reads are not to be had, every
+    // frame is drawn directly
+    this.skyMotion = !this.sky?.motion ? null : this.sky.motionBy ?? (direct3d ? 'passes' : 'targets');
+    this.skyDraw = this.skyMotion === 'targets' ? gl.getExtension('WEBGL_draw_buffers') : null;
+    if (this.skyDraw && (gl.getParameter(this.skyDraw.MAX_DRAW_BUFFERS_WEBGL) as number) < 2) this.skyDraw = null;
+    if (this.skyMotion === 'targets' && !this.skyDraw && !this.sky?.motionBy) this.skyMotion = 'passes';
     if (this.sky && (!gl.getExtension('OES_texture_half_float') || !gl.getExtension('OES_texture_half_float_linear')
       || (gl.getParameter(gl.MAX_TEXTURE_IMAGE_UNITS) as number) < 8
-      || (this.sky.motion && (!this.skyDraw || (gl.getParameter(this.skyDraw.MAX_DRAW_BUFFERS_WEBGL) as number) < 2)))) {
+      || (this.skyMotion === 'targets' && !this.skyDraw))) {
       this.skySupport = false;
     }
     // On Windows, linkProgram is where ANGLE hands the whole shader to the
@@ -700,6 +763,8 @@ export class AtmosphereRenderer {
     this.parallel = this.opts.compile === 'sync'
       ? null
       : gl.getExtension('KHR_parallel_shader_compile');
+    this.persists = this.parallel !== null && chromium && direct3d;
+    this.direct3d = direct3d;
 
     this.noise = this.createNoise(gl);
     this.noiseQ = this.createNoiseQuads(gl);
@@ -724,13 +789,16 @@ export class AtmosphereRenderer {
     if (!this.parallel) this.checkReady();
     // A renderer driven directly may wait for onReady before its first
     // render(), and then nothing ever says which variant to compile. If a
-    // turn passes without a prepare() or a frame, compile the one program
-    // that can draw anything, so onReady still comes
+    // moment passes without a prepare() or a frame, compile the one program
+    // that can draw anything, so onReady still comes. (Longer than an
+    // animation frame takes to come round: a loop that says what it needs only
+    // in its first one had this program, the longest there is to link,
+    // started beside its own)
     else setTimeout(() => {
       if (!this.gl || this.lost || this.variants.size > 0) return;
       this.wanted = this.keysFor(null)[0].key;
       this.ensure(this.wanted);
-    }, 0);
+    }, UNASKED_AFTER_MS);
   }
 
   /**
@@ -747,6 +815,7 @@ export class AtmosphereRenderer {
    *   its own beside it, each link slowing the other where links are slow.
    */
   prepare(s: AtmosphereState, camera?: Camera): void {
+    this.prepared = [s, camera];
     if (!this.gl || this.lost) return;
     const keys = this.programsFor(s);
     if (camera) {
@@ -755,8 +824,20 @@ export class AtmosphereRenderer {
       view.reverse().forEach((k) => { if (!keys.includes(k.key)) keys.unshift(k.key); });
     }
     // (what the first frame will ask for: without the parhelia, drawn apart)
-    if (this.current === null) this.wanted = keys[0];
+    if (this.current === null) {
+      this.wanted = keys[0];
+      this.wantedOwn = this.ownKey(s);
+    }
     keys.forEach((key, i) => { if (i === 0) this.ensure(key); else this.ensureLater(key); });
+  }
+
+  /**
+   * The key a state would be drawn with if every combination had its own
+   * program, where it has not: what a shared program's first paint is taken
+   * from (startFirstPaint), and whether there is a tower for it to fade in
+   */
+  private ownKey(s: AtmosphereState): number {
+    return featureKeys(s, this.rays, this.cbMode, this.evoNow)[0].key | (this.cloudScale < 1 || this.rays > 0 ? SPLIT_KEY : 0);
   }
 
   /** the variants a state is drawn with, in the order prepare() starts them */
@@ -778,12 +859,26 @@ export class AtmosphereRenderer {
     return out;
   }
 
+  /**
+   * A context that is lost, whether or not its event has been dispatched yet.
+   * A lost context makes no shader, and answers that every link has completed
+   * and that none succeeded: taken at its word, a loss while a program links
+   * (seconds where the driver compiles through D3D, and a remote session
+   * connecting or a driver resetting is all it takes) reads as a shader the
+   * device refused, and says so to onReady, a moment before the context comes
+   * back and draws. So nothing is compiled, and no link collected, until it
+   * has: init() starts over on the restore.
+   */
+  private contextGone(gl: WebGLRenderingContext): boolean {
+    return this.lost || gl.isContextLost();
+  }
+
   /** the variant for a key, compiling it if this is the first ask */
   private ensure(key: number): Variant | null {
     const have = this.variants.get(key);
     if (have) return have;
     const gl = this.gl;
-    if (!gl) return null;
+    if (!gl || this.contextGone(gl)) return null;
     const compile = (type: number, src: string): WebGLShader | null => {
       const sh = gl.createShader(type);
       if (!sh) return null;
@@ -792,15 +887,18 @@ export class AtmosphereRenderer {
       // (asking now would wait out the compile on this thread. In parallel
       // the asking waits for the link to finish, whose log tells of it too)
       if (!this.parallel && !gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-        console.error('atmosphere shader compile error:', gl.getShaderInfoLog(sh));
+        if (!this.contextGone(gl)) console.error('atmosphere shader compile error:', gl.getShaderInfoLog(sh));
         gl.deleteShader(sh);
         return null;
       }
       return sh;
     };
     const vs = compile(gl.VERTEX_SHADER, VERT);
-    const fs = compile(gl.FRAGMENT_SHADER, fragSource(this.explicitLod, (key & SPLIT_KEY) !== 0, key, this.skyDraw !== null));
+    const fs = compile(gl.FRAGMENT_SHADER, fragSource(this.explicitLod, (key & SPLIT_KEY) !== 0, key, this.skyMotion === 'passes' ? 'passes' : this.skyMotion !== null, this.direct3d));
     const prog = vs && fs ? gl.createProgram() : null;
+    // (asking blocks for the whole compile under 'sync': lost in the middle
+    // of one is lost, not refused)
+    if ((!vs || !fs || !prog) && this.contextGone(gl)) return null;
     if (!vs || !fs || !prog) {
       if (vs) gl.deleteShader(vs);
       if (fs) gl.deleteShader(fs);
@@ -878,11 +976,17 @@ export class AtmosphereRenderer {
    * tower beside it, a few seconds' work, to draw until the tower's own lands
    * (see firstPaintKey). Where links take milliseconds, as they do elsewhere
    * and on any later visit, the moment passes first and this never happens.
+   *
+   * A program shared between every weather takes as long whatever the sky, so
+   * there a sky with no tower is drawn too, by the program it would have had
+   * to itself: the finished picture, a good fifteen seconds sooner.
    */
   private startFirstPaint(): void {
-    if (this.reportedReady || this.firstPaint >= 0 || this.usesSharedProgram) return;
+    if (this.reportedReady || this.firstPaint >= 0 || this.opts.variants === false) return;
     if (performance.now() - this.linkBegan < FIRST_PAINT_AFTER_MS) return;
-    const key = firstPaintKey(this.wanted);
+    const from = this.opts.variants === 'shared' ? this.wantedOwn : this.wanted;
+    if (from < 0) return;
+    const key = firstPaintKey(from);
     if (key === this.wanted) return;
     this.firstPaint = key;
     this.ensure(key);
@@ -929,7 +1033,7 @@ export class AtmosphereRenderer {
     const step = (): void => {
       this.poll = 0;
       const gl = this.gl, parallel = this.parallel;
-      if (!gl || !parallel) return;
+      if (!gl || !parallel || this.contextGone(gl)) return;
       this.startFirstPaint();
       let pending = false, finished = false;
       for (const v of this.variants.values()) {
@@ -1061,6 +1165,7 @@ export class AtmosphereRenderer {
     const gl = this.gl;
     if (!gl) return;
     if (!gl.getProgramParameter(v.program, gl.LINK_STATUS)) {
+      if (this.contextGone(gl)) return;
       console.error('atmosphere shader link error:', gl.getProgramInfoLog(v.program));
       gl.deleteProgram(v.program);
       v.failed = true;
@@ -1079,8 +1184,63 @@ export class AtmosphereRenderer {
     gl.uniform1i(v.u.u_flow?.location ?? null, 5);
     gl.uniform1i(v.u.u_flow2?.location ?? null, 6);
     gl.uniform1i(v.u.u_morph?.location ?? null, 7);
+    this.persist(gl, v.program);
     v.linked = true;
     this.checkReady();
+  }
+
+  /**
+   * Get a program that linked in the background into the browser's shader
+   * cache, so the next visit does not compile it again.
+   *
+   * Chromium keeps linked programs on disk, but (as of 159) hardly ever these:
+   * it collects a parallel link's result at a point where its disk cache is
+   * not attached, so the program is kept only in the GPU process's memory. A
+   * reload finds it there, but the first visit after the browser has been
+   * closed pays the same seconds of D3D compile again. ANGLE stores a
+   * program a second time when a draw needs an executable its link did not
+   * build, and that store does reach the disk. Under Direct3D the vertex
+   * shader is built per input layout, so one draw with the position fed as
+   * bytes instead of floats is such a draw (not normalized: only a format the
+   * shader has to convert itself gets an executable of its own). It costs the compile of a two-line
+   * vertex shader (≈10 ms in the GPU process, once per program per browser
+   * profile: the stored program carries both layouts, and then the draw is
+   * only a pixel). Into a 1×1 target of its own, so the canvas is neither
+   * drawn on nor marked for presenting, and after the program's samplers
+   * have their units, so the draw is valid.
+   *
+   * Leaves the program in use, and the framebuffer, viewport and attribute
+   * as a frame expects to find them. Nothing shows when it stops working:
+   * `scripts/bench-link.mjs --baseline none --profile <dir> --repeats 3` does,
+   * on Windows, in the links of the second and third visit.
+   */
+  private persist(gl: WebGLRenderingContext, program: WebGLProgram): void {
+    if (!this.persists) return;
+    if (!this.persistFbo) {
+      this.persistRb = gl.createRenderbuffer();
+      this.persistFbo = gl.createFramebuffer();
+      this.persistBuffer = gl.createBuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, this.persistRb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA4, 1, 1);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.persistFbo);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, this.persistRb);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.persistBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Int8Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.persistFbo);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.persistBuffer);
+    }
+    gl.viewport(0, 0, 1, 1);
+    gl.useProgram(program);
+    gl.vertexAttribPointer(0, 2, gl.BYTE, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    // (no frame may follow to carry it: a tab in the background, a still sky)
+    gl.flush();
   }
 
   /**
@@ -1322,8 +1482,8 @@ export class AtmosphereRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.skyTex[a.slot]);
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D, this.skyTex[b.slot]);
-    // their motion (without it — no second target on this context — the
-    // composite reads nothing to move and mixes them as they stand)
+    // their motion (without it — motion: false — the composite reads nothing
+    // to move and mixes them as they stand)
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, this.skyFlow[a.slot]);
     gl.activeTexture(gl.TEXTURE6);
@@ -1389,6 +1549,14 @@ export class AtmosphereRenderer {
     uniform1f(gl, u.u_lensDrops, 0);
     uniform1f(gl, u.u_p3, 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const flow = this.skyFlowFbo[key.slot];
+    if (flow) {
+      // the same slice again, for its motion
+      uniform1f(gl, u.u_cachePass, 1);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, flow);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      uniform1f(gl, u.u_cachePass, 0);
+    }
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
@@ -1482,9 +1650,11 @@ export class AtmosphereRenderer {
       this.morphLink = program;
     }
     const program = this.morphLink;
+    if (this.contextGone(gl)) return null;
     if (this.parallel && !gl.getProgramParameter(program, this.parallel.COMPLETION_STATUS_KHR)) return null;
     this.morphLink = null;
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      if (this.contextGone(gl)) return null;
       console.error('atmosphere morph shader link error:', gl.getProgramInfoLog(program));
       gl.deleteProgram(program);
       this.morphFailed = true;
@@ -1497,6 +1667,7 @@ export class AtmosphereRenderer {
     gl.uniform1i(u.u_kb?.location ?? null, 4);
     gl.uniform1i(u.u_fa?.location ?? null, 5);
     gl.uniform1i(u.u_fb?.location ?? null, 6);
+    this.persist(gl, program);
     this.morph = { program, u };
     return this.morph;
   }
@@ -1532,16 +1703,16 @@ export class AtmosphereRenderer {
     // The motion is a second target of the same half-float RGBA (a draw into
     // two must draw into alike: an 8-bit second is FRAMEBUFFER_UNSUPPORTED
     // on Metal), twice the slots' memory
-    const db = this.skyDraw;
+    const db = this.skyDraw, motion = this.skyMotion !== null;
     this.freeSky(gl);
     let ok = true;
     for (let i = 0; i < 4 && ok; i++) {
       const [w, h] = i === SOFT_SLOT ? softSize : size;
-      const tex = mk(w, h), flow = db ? mk(w, h) : null, fbo = gl.createFramebuffer();
+      const tex = mk(w, h), flow = motion ? mk(w, h) : null, fbo = gl.createFramebuffer();
       this.skyTex[i] = tex;
       this.skyFlow[i] = flow;
       this.skyFbo[i] = fbo;
-      if (!tex || !fbo || (db && !flow)) { ok = false; break; }
+      if (!tex || !fbo || (motion && !flow)) { ok = false; break; }
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       if (db && flow) {
@@ -1549,7 +1720,17 @@ export class AtmosphereRenderer {
         db.drawBuffersWEBGL([db.COLOR_ATTACHMENT0_WEBGL, db.COLOR_ATTACHMENT1_WEBGL]);
       }
       ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-      if (ok && db && i !== SOFT_SLOT) {
+      if (ok && flow && !db) {
+        const ff = gl.createFramebuffer();
+        this.skyFlowFbo[i] = ff;
+        if (!ff) ok = false;
+        else {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, ff);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, flow, 0);
+          ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        }
+      }
+      if (ok && motion && i !== SOFT_SLOT) {
         // and its morph (MORPH_FRAG), a quarter the size each way, cleared:
         // until one is found, nothing moves
         const m = mk(Math.ceil(size[0] / 4), Math.ceil(size[1] / 4)), mf = gl.createFramebuffer();
@@ -1573,9 +1754,9 @@ export class AtmosphereRenderer {
     }
     this.skySupport = true;
     this.skySize = [size[0], size[1]];
-    this.sky!.layers = db ? 2 : 1;
+    this.sky!.layers = motion ? 2 : 1;
     // (its program's compile started now, not on the frame that first wants it)
-    if (db) this.morphProgram(gl);
+    if (motion) this.morphProgram(gl);
     return true;
   }
 
@@ -1584,6 +1765,8 @@ export class AtmosphereRenderer {
       if (this.skyFbo[i]) gl.deleteFramebuffer(this.skyFbo[i]);
       if (this.skyTex[i]) gl.deleteTexture(this.skyTex[i]);
       if (this.skyFlow[i]) gl.deleteTexture(this.skyFlow[i]);
+      if (this.skyFlowFbo[i]) gl.deleteFramebuffer(this.skyFlowFbo[i]);
+      this.skyFlowFbo[i] = null;
       if (this.skyMorph[i]) gl.deleteTexture(this.skyMorph[i]);
       if (this.skyMorphFbo[i]) gl.deleteFramebuffer(this.skyMorphFbo[i]);
       this.skyFbo[i] = null;
@@ -1619,8 +1802,9 @@ export class AtmosphereRenderer {
     }
     if (ks.length === 1) {
       this.wantedVol = -1;
+      if (this.current === null) this.wantedOwn = this.ownKey(s);
       const v = this.pick(ks[0].key);
-      return v ? this.firstPaintFade(v) ?? [{ v, share: 1 }] : null;
+      return v ? this.firstPaintFade(v, s) ?? [{ v, share: 1 }] : null;
     }
     const [a, b] = ks;
     this.wantedVol = b.key;
@@ -1644,12 +1828,12 @@ export class AtmosphereRenderer {
    * — and for a still frame, which is drawn once and would stay at the start of
    * the fade: only a frame following closely on the last one starts it.
    */
-  private firstPaintFade(v: Variant): { v: Variant; share: number }[] | null {
+  private firstPaintFade(v: Variant, s: AtmosphereState): { v: Variant; share: number }[] | null {
     const now = performance.now();
     const follows = now - this.lastFrame < FIRST_PAINT_FADE_GAP_MS;
     this.lastFrame = now;
     const from = this.variants.get(this.firstPaint);
-    if (!from?.linked || v === from || !(v.key & FEATURE.CB)) return null;
+    if (!from?.linked || v === from || !((this.opts.variants === 'shared' ? this.ownKey(s) : v.key) & FEATURE.CB)) return null;
     if (!this.fadeBegan) {
       if (this.current !== from || !follows) return null;
       this.fadeBegan = now;
@@ -1935,6 +2119,8 @@ export class AtmosphereRenderer {
     // bind every frame rather than only at init: another renderer sharing this
     // canvas (or anything else touching the context) may have swapped programs
     gl.useProgram(v.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     const u = this.u;
     if (u.u_turrets) this.updateTurrets(gl, s, evo);
     if (u.u_noiseQ) {
@@ -2066,6 +2252,9 @@ export class AtmosphereRenderer {
     if (gl) {
       for (const v of this.variants.values()) if (!v.failed) gl.deleteProgram(v.program);
       if (this.buffer) gl.deleteBuffer(this.buffer);
+      if (this.persistBuffer) gl.deleteBuffer(this.persistBuffer);
+      if (this.persistFbo) gl.deleteFramebuffer(this.persistFbo);
+      if (this.persistRb) gl.deleteRenderbuffer(this.persistRb);
       if (this.noise) gl.deleteTexture(this.noise);
       if (this.noiseQ) gl.deleteTexture(this.noiseQ);
       if (this.turrets) gl.deleteTexture(this.turrets);
@@ -2084,6 +2273,9 @@ export class AtmosphereRenderer {
     this.variants = new Map();
     this.current = null;
     this.buffer = null;
+    this.persistBuffer = null;
+    this.persistFbo = null;
+    this.persistRb = null;
     this.noise = null;
     this.noiseQ = null;
     this.turrets = null;

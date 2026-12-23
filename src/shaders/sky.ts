@@ -135,6 +135,9 @@ uniform float u_xfade;     // the share this draw is laid over the last at: the 
 #define u_cloudMode CLOUD_CACHE
 uniform vec4 u_map0;       // a keyframe's map: azimuth at its middle, elevation at its foot, the azimuth and elevation it spans (radians)
 uniform vec4 u_map1;       // the composite's second keyframe's map (the build's is u_map0)
+#ifdef CACHE_PASSES
+uniform float u_cachePass; // build, where the motion is a pass of its own: 1 in that pass
+#endif
 uniform vec3 u_mapStep;    // build: one texel's azimuth and elevation steps, and the pixel angle of the view it is built for
 uniform float u_mapMix;    // composite: the share of the second keyframe
 uniform sampler2D u_clouds;  // the composite's first keyframe: rgb = what the stack adds, a = what it lets through
@@ -858,8 +861,9 @@ void main() {
 
   // ── Lens droplets (rain only. Refract the UV before deciding the view direction, distorting the image itself) ──
   // u_lensDrops at 0 skips the whole block — and the rim darkening at the end, which keys off dropMask
-  float dropAmt = smoothstep(0.05, 0.5, u_rain) * u_lensDrops;
   float dropMask = 0.0;
+#ifdef FEAT_RAIN
+  float dropAmt = smoothstep(0.05, 0.5, u_rain) * u_lensDrops;
   if (dropAmt > 0.001) {
     vec2 dg = p * vec2(aspect, 1.0) * 4.0;
     vec2 cell = floor(dg);
@@ -877,6 +881,7 @@ void main() {
     p += dv * str * 2.2;
     dropMask = max(dropMask, str);
   }
+#endif
 
   // ── View ray ──
   vec3 rd = viewRay(p * 2.0 - 1.0, u_cam.x, u_cam.y, u_cam.z, aspect);
@@ -1256,6 +1261,7 @@ ${UPPER_CLOUDS}${THUNDERHEAD_LAYER}${LOW_CLOUDS}
   // Near the horizon the cloud plane's projection diverges and high
   // frequency breaks down, so squeeze this into a band and stretch the
   // threshold's ramp wide to dissolve it into an outline-less haze instead.
+#ifdef FEAT_CLOUD_LAYERS
   float fband = smoothstep(0.015, 0.075, rd.y) * smoothstep(0.42, 0.10, rd.y);
   if (u_mid.z > 0.02 && fband > 0.001 && stack) {
     vec2 fuv = planeUV(rd, rdY, ALT_LOW * 0.42, u_windOff * 2.4) + 77.0;
@@ -1264,6 +1270,7 @@ ${UPPER_CLOUDS}${THUNDERHEAD_LAYER}${LOW_CLOUDS}
     vec3 fcol = mix(vec3(0.030, 0.033, 0.040), vec3(0.26, 0.27, 0.29), dayF);
     OVERM(fcol, fr.x * u_mid.z * fband * 0.80, MV_PLANE(ALT_LOW * 0.42, 2.4));
   }
+#endif
 
   // ── Applying the stack (the split variant) ──
 #ifdef CLOUD_SPLIT
@@ -1299,7 +1306,13 @@ ${UPPER_CLOUDS}${THUNDERHEAD_LAYER}${LOW_CLOUDS}
 #if defined(CACHE_BUILD) && defined(CACHE_MOTION)
     // the keyframe's second target: its velocity, times the stack's cover so a
     // bilinear read of it weights each texel as the stack does, and the cover
+#ifdef CACHE_PASSES
+    // (as a second pass into that target, where a program that writes two is
+    // compiled again at its first draw, with everything waiting: Direct3D)
+    if (u_cachePass > 0.5) FRAG_OUT = vec4(mvP / max(mvW, 1e-6) * (1.0 - cT), 1.0 - cT, 0.0);
+#else
     gl_FragData[1] = vec4(mvP / max(mvW, 1e-6) * (1.0 - cT), 1.0 - cT, 0.0);
+#endif
 #endif
     return;
   }

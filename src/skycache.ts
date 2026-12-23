@@ -76,12 +76,24 @@ export interface SkyCacheOptions {
    * known to have, and along the reshaping found between the keyframes. A
    * cloud then moves on continuously, rather than sitting still and
    * dissolving into its next place a keyframe later. Needs a second target
-   * per slot (WEBGL_draw_buffers): the slots' memory twice over, and a
-   * sixteenth more; a context without it draws every frame directly. false:
+   * per slot: the slots' memory twice over, and a sixteenth more. false:
    * the keyframes are mixed as they stand, at half the memory and a crossfade
-   * plain to see. Defaults to true
+   * plain to see.
+   *
+   * The motion is written one of two ways, and true picks between them.
+   * `'targets'`: as the keyframe is built, into a second render target
+   * (WEBGL_draw_buffers; a context without it draws every frame directly).
+   * `'passes'`: by building each slice a second time, into a target of its
+   * own — the same picture, for twice the build's time (a summer sky's cached
+   * frames take a quarter more GPU time at 1600×900 on a Radeon 8060S; more
+   * where keyframes come oftener, in a strong wind or at 30 frames a second).
+   * true is `'passes'` under Direct3D, where a program that writes two targets
+   * is compiled a second time at its first draw, with every page's drawing
+   * stopped while it is (3–17 s measured, for each new set of cloud features
+   * the browser has not kept), and on a context without WEBGL_draw_buffers;
+   * and `'targets'` everywhere else. Defaults to true
    */
-  motion?: boolean;
+  motion?: boolean | 'targets' | 'passes';
   /**
    * The most of the clouds' clocks one keyframe interval may span — the
    * animator's integrated wind and evolution: where they run fast for the
@@ -292,6 +304,8 @@ export class SkyCacheScheduler {
   readonly windRun: number;
   readonly evoRun: number;
   readonly motion: boolean;
+  /** how the motion is to be written, where that was asked for by name (null: as suits the backend) */
+  readonly motionBy: 'targets' | 'passes' | null;
   readonly soft: number;
   /** the targets a slot holds: 1, or 2 with its motion (set by the renderer) */
   layers = 1;
@@ -330,7 +344,8 @@ export class SkyCacheScheduler {
     this.margin = o.margin ?? 0.12;
     this.windRun = o.windRun ?? 0.012;
     this.evoRun = o.evoRun ?? 0.025;
-    this.motion = o.motion ?? true;
+    this.motion = (o.motion ?? true) !== false;
+    this.motionBy = o.motion === 'targets' || o.motion === 'passes' ? o.motion : null;
     this.soft = o.soft ?? 0.4;
   }
 
