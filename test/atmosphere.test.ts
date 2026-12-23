@@ -417,3 +417,11 @@ describe('settling', () => {
     await expect(waiting).resolves.toBe(false);
   });
 });
+
+it('keeps the current camera for undefined fields in a partial update', () => {
+  const { sky } = mount({ camera: { yaw: 1, pitch: 0.2, fov: 1.2 } });
+  sky.set({ camera: { yaw: undefined, pitch: 0, fov: undefined } });
+  expect(sky.camera).toEqual({ yaw: 1, pitch: 0, fov: 1.2 });
+  sky.jump({ camera: { yaw: 0, pitch: undefined } });
+  expect(sky.camera).toEqual({ yaw: 0, pitch: 0, fov: 1.2 });
+});

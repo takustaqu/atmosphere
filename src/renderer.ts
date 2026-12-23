@@ -202,6 +202,12 @@ export interface RendererOptions {
    */
   onLinked?: () => void;
   /**
+   * Whether another frame will follow to advance the first-paint fade.
+   * Return false for still images, including their light probes. When
+   * omitted, the renderer infers a running loop from the frame interval.
+   */
+  isAnimating?: () => boolean;
+  /**
    * Draw the clouds at this fraction of the frame's resolution, each way, and
    * lay them over a full-resolution sky. Defaults to 1: one pass, as always.
    *
@@ -337,6 +343,8 @@ export class AtmosphereRenderer {
   private canvas: HTMLCanvasElement;
   private readonly opts: RendererOptions;
   private gl: WebGLRenderingContext | null = null;
+  // A fatal shader failure disables drawing, but dispose() still owns this context.
+  private failedContext: WebGLRenderingContext | null = null;
   // the compiled variants by feature key (see FEATURE), the one that drew the
   // last frame, and the key the last frame asked for
   private variants = new Map<number, Variant>();
@@ -440,7 +448,11 @@ export class AtmosphereRenderer {
   private poll: ReturnType<typeof setTimeout> | 0 = 0;
   // kept so dispose() can detach them. A disposed renderer that still listens
   // would re-init on a context restore and steal the live renderer's program
-  private readonly onLost = (e: Event) => { e.preventDefault(); this.lost = true; };
+  private readonly onLost = (e: Event) => {
+    e.preventDefault();
+    this.lost = true;
+    this.stopPolling();
+  };
   private readonly onRestored = () => { this.lost = false; this.init(); };
 
   constructor(canvas: HTMLCanvasElement, options: RendererOptions = {}) {
@@ -499,7 +511,8 @@ export class AtmosphereRenderer {
    */
   isSettled(s: AtmosphereState): boolean {
     if (!this.ready) return false;
-    if (this.fadeBegan > 0 && performance.now() - this.fadeBegan < FIRST_PAINT_FADE_MS) return false;
+    if (this.fadeBegan > 0 && this.opts.isAnimating?.() !== false
+      && performance.now() - this.fadeBegan < FIRST_PAINT_FADE_MS) return false;
     let linking = this.linkQueue.length > 0;
     if (!linking) for (const v of this.variants.values()) if (!v.linked && !v.failed) { linking = true; break; }
     if (!linking) return true;
@@ -633,6 +646,7 @@ export class AtmosphereRenderer {
   }
 
   private init(): void {
+    this.failedContext = null;
     this.variants = new Map();
     this.linkQueue = [];
     this.firstPaint = -1;
@@ -929,7 +943,7 @@ export class AtmosphereRenderer {
     const step = (): void => {
       this.poll = 0;
       const gl = this.gl, parallel = this.parallel;
-      if (!gl || !parallel) return;
+      if (!gl || !parallel || this.lost) return;
       this.startFirstPaint();
       let pending = false, finished = false;
       for (const v of this.variants.values()) {
@@ -942,8 +956,11 @@ export class AtmosphereRenderer {
           if (wasReady === this.reportedReady) finished = true;
         } else pending = true;
       }
-      if (pending) this.poll = setTimeout(step, POLL_MS);
-      else {
+      if (pending) {
+        // Starting the first paint inside this poll may already have
+        // scheduled the next one. Keep a single timer that loss can cancel.
+        if (!this.poll) this.poll = setTimeout(step, POLL_MS);
+      } else {
         // the next one that is still to do, if any (an urgent ask may have
         // started one of them since, and a shader that fails to compile
         // starts nothing to wait for)
@@ -1099,7 +1116,7 @@ export class AtmosphereRenderer {
     }
     const gl = this.gl;
     if (gl) {
-      for (const o of this.variants.values()) if (o.linked) gl.deleteProgram(o.program);
+      for (const o of this.variants.values()) if (!o.failed) gl.deleteProgram(o.program);
       if (this.noise) gl.deleteTexture(this.noise);
       if (this.noiseQ) gl.deleteTexture(this.noiseQ);
       if (this.turrets) gl.deleteTexture(this.turrets);
@@ -1109,6 +1126,7 @@ export class AtmosphereRenderer {
     this.noise = null;
     this.noiseQ = null;
     this.turrets = null;
+    this.failedContext = gl;
     this.gl = null;
     this.checkReady();
   }
@@ -1641,10 +1659,15 @@ export class AtmosphereRenderer {
    * The tower coming in over the first paint, once its program has landed:
    * the sky's own frame laid over the first-paint one at a share that climbs,
    * through the 'auto' crossfade's own draw. Null when there is nothing to fade
-   * — and for a still frame, which is drawn once and would stay at the start of
-   * the fade: only a frame following closely on the last one starts it.
+   * — and for a still frame, whose redraws as programs link can come just
+   * as close together as the ticks of a running loop.
    */
   private firstPaintFade(v: Variant): { v: Variant; share: number }[] | null {
+    if (this.opts.isAnimating?.() === false) {
+      this.fadeBegan = 0;
+      this.lastFrame = 0;
+      return null;
+    }
     const now = performance.now();
     const follows = now - this.lastFrame < FIRST_PAINT_FADE_GAP_MS;
     this.lastFrame = now;
@@ -2059,7 +2082,8 @@ export class AtmosphereRenderer {
    *   the live renderer's own context.
    */
   dispose(options: { loseContext?: boolean } = {}): void {
-    const gl = this.gl;
+    const gl = this.gl ?? this.failedContext;
+    this.failedContext = null;
     this.stopPolling();
     this.canvas.removeEventListener('webglcontextlost', this.onLost);
     this.canvas.removeEventListener('webglcontextrestored', this.onRestored);

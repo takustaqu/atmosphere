@@ -118,6 +118,11 @@ describe('resolveCamera', () => {
     expect(resolveCamera(null)).toEqual(DEFAULT_CAMERA);
   });
 
+  it('uses defaults for undefined fields and keeps zero angles', () => {
+    expect(resolveCamera({ yaw: undefined, pitch: undefined, fov: undefined })).toEqual(resolveCamera());
+    expect(resolveCamera({ yaw: 0, pitch: 0, fov: undefined })).toEqual({ yaw: 0, pitch: 0, fov: DEFAULT_CAMERA.fov });
+  });
+
   it('does not hand back the shared DEFAULT_CAMERA object', () => {
     expect(resolveCamera()).not.toBe(DEFAULT_CAMERA);
   });

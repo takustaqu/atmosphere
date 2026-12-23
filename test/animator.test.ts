@@ -37,12 +37,56 @@ describe('lerpWrapped', () => {
   it('angles at k = 1 land on the target', () => {
     expect(lerpWrapped(6.0, 0.4, 1, TAU)).toBeCloseTo(0.4, 12);
   });
+
+  it('takes the same short arc across any number of negative turns', () => {
+    expect(lerpWrapped(170, -170, 0.25, 180)).toBe(175);
+    expect(lerpWrapped(-550, -710, 0.25, 180)).toBe(175);
+    expect(lerpWrapped(-710, -550, 0.25, 180)).toBe(5);
+  });
+
+  it('keeps the negative direction for a half-period tie', () => {
+    expect(lerpWrapped(0, 12, 0.5, 24)).toBe(18);
+    expect(lerpWrapped(0, -60, 0.5, 24)).toBe(18);
+  });
 });
 
 const CALM = resolveConditions({ time: 6, weather: 'clear' });
 const STORM = resolveConditions({ time: 15, weather: 'thunderstorm', filter: 'sepia' });
 
 describe('StateAnimator', () => {
+  it('holds a polarizer still when its angle is a negative whole turn', () => {
+    const s = resolveConditions({ polarizer: { strength: 1, angle: -TAU } });
+    const a = new StateAnimator(s);
+    for (let i = 0; i < 120; i++) {
+      a.step(s, 1 / 60);
+      expect(a.current.polarizer.angle).toBeCloseTo(0, 12);
+    }
+  });
+
+  it('treats undefined options like omitted options', () => {
+    const defaults = new StateAnimator(CALM);
+    const a = new StateAnimator(CALM, {
+      tau: undefined, windBase: undefined, windGust: undefined, evoBase: undefined,
+      evoGust: undefined, windPerHour: undefined, evoPerHour: undefined,
+    });
+    defaults.step(STORM, 0.1);
+    a.step(STORM, 0.1);
+    expect(a.current).toEqual(defaults.current);
+    expect(a.wind).toBe(defaults.wind);
+    expect(a.evolution).toBe(defaults.evolution);
+  });
+
+  it('keeps explicit zero speeds even as the wind and time of day change', () => {
+    const a = new StateAnimator(CALM, {
+      tau: 0, windBase: 0, windGust: 0, evoBase: 0, evoGust: 0, windPerHour: 0, evoPerHour: 0,
+    });
+    const { wind, evolution } = a;
+    a.step(STORM, 0.1);
+    expect(a.current.timeOfDay).toBe(STORM.timeOfDay);
+    expect(a.wind).toBe(wind);
+    expect(a.evolution).toBe(evolution);
+  });
+
   it.each([0, -1])('applies tau=%i immediately even on a zero-duration redraw', tau => {
     const a = new StateAnimator(STORM, { tau });
     a.step(CALM, 0);

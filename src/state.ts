@@ -163,5 +163,14 @@ export function resolveConditions(c: Conditions): AtmosphereState {
 
 /** Fill in a partially-specified camera */
 export function resolveCamera(c?: Partial<Camera> | null): Camera {
-  return { ...DEFAULT_CAMERA, ...c };
+  return mergeCamera(DEFAULT_CAMERA, c);
+}
+
+/** Use the current framing for any fields left undefined in a camera update. */
+export function mergeCamera(base: Camera, c?: Partial<Camera> | null): Camera {
+  return {
+    yaw: c?.yaw ?? base.yaw,
+    pitch: c?.pitch ?? base.pitch,
+    fov: c?.fov ?? base.fov,
+  };
 }

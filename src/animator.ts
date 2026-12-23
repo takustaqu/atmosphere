@@ -66,8 +66,13 @@ function copyNested(s: AtmosphereState): Pick<AtmosphereState, 'filter' | 'tone'
 /** Interpolate a circular quantity along its shorter arc (so 23:00→01:00 doesn't wrap the long way) */
 export function lerpWrapped(from: number, to: number, k: number, period: number): number {
   const half = period / 2;
-  const d = ((to - from + period * 1.5) % period) - half;
-  return (from + d * k + period) % period;
+  // Either angle may be many turns below zero. Reduce the signed difference
+  // to [-half, half) so a half-turn still takes the negative direction.
+  let d = (to - from) % period;
+  if (d >= half) d -= period;
+  else if (d < -half) d += period;
+  const value = (from + d * k) % period;
+  return value > 0 ? value : (value + period) % period;
 }
 
 export class StateAnimator {
@@ -85,7 +90,15 @@ export class StateAnimator {
 
   constructor(initial: AtmosphereState, options: AnimatorOptions = {}) {
     this.current = { ...initial, ...copyNested(initial) };
-    this.opts = { ...DEFAULTS, ...options };
+    this.opts = {
+      tau: options.tau ?? DEFAULTS.tau,
+      windBase: options.windBase ?? DEFAULTS.windBase,
+      windGust: options.windGust ?? DEFAULTS.windGust,
+      evoBase: options.evoBase ?? DEFAULTS.evoBase,
+      evoGust: options.evoGust ?? DEFAULTS.evoGust,
+      windPerHour: options.windPerHour ?? DEFAULTS.windPerHour,
+      evoPerHour: options.evoPerHour ?? DEFAULTS.evoPerHour,
+    };
   }
 
   get wind(): number { return this.windOff; }

@@ -389,6 +389,9 @@ export class SkyCacheScheduler {
     // ── the maps' size, for the view's density ──
     const want = this.density / viewPx;
     const ext0 = viewExtent(camera, aspect, camera.yaw);
+    // A view entirely below the stack has nothing to cache. At the nadir
+    // even the extra space above the view can end below the map's foot.
+    if (ext0.elHi <= CACHE_EL0) { this.reset(); return none('below'); }
     const topNeed = Math.min(Math.PI / 2, ext0.elHi + 0.3);
     // (a window's width: the view's own and the margin either side, with
     // room to widen into as the view turns — see layout)
@@ -401,7 +404,7 @@ export class SkyCacheScheduler {
       const whole = Math.ceil(TAU * want) + 2;
       const W = this.region === 'view' ? Math.min(whole, Math.ceil(azNeed * 1.4 * want) + 2) : whole;
       const H = Math.ceil((top - CACHE_EL0) * want);
-      if (W > f.maxTexture || H > f.maxTexture || W * H > this.budget) {
+      if (!(W > 2 && H > 0) || W > f.maxTexture || H > f.maxTexture || W * H > this.budget) {
         this.reset();
         this.texelsPerRad = 0;
         return none('density');
@@ -441,7 +444,9 @@ export class SkyCacheScheduler {
     // windRun and evoRun ask for
     const clock = f.clocks.wind + f.clocks.evo;
     const rClock = this.rate.wind + this.rate.evo;
-    if (!(rClock > 0) && !this.running) return none('still');
+    // The smoothed rate can stay positive long after the clouds stop.
+    // Keep a pair in hand, but wait for motion before starting a new one.
+    if (!this.running && (!p || clock <= p.wind + p.evo)) return none('still');
     // (N frames' worth, or fewer where the clocks would run further than
     // windRun or evoRun between keyframes: see SkyCacheOptions.windRun. Left
     // alone unless it is well out: the rate of an uneven run wavers by a fifth)
@@ -449,21 +454,25 @@ export class SkyCacheScheduler {
     const wantC = rClock * Math.max(Math.min(4, N), n);
     if (!this.running || Math.abs(wantC / this.dC - 1) > 0.25) this.dC = wantC;
     if (!this.running) {
+      // An interval smaller than the clock's precision can round away.
+      this.marks = [clock, clock + this.dC, clock + 2 * this.dC];
+      if (!(this.marks[1] > clock && this.marks[2] > this.marks[1])) return none('still');
       this.running = true;
       this.keys = [];
       this.a = -2;
-      this.marks = [clock, clock + this.dC, clock + 2 * this.dC];
       this.lastA = this.a;
     }
-    // in keyframe intervals: the pair a, a+1 is shown while the clock runs from one mark to the next
-    while (clock >= this.marks[1] - 1e-9 * this.dC) {
+    // Only a+2 could have been built ahead of the pair a, a+1. Crossing
+    // two marks already needs a+3, so there is at most one step to take.
+    const tolerance = 1e-9 * this.dC;
+    if (clock >= this.marks[2] - tolerance) { this.reset(); return none('passed'); }
+    if (clock >= this.marks[1] - tolerance) {
+      const next = this.marks[2] + this.dC;
+      if (!(next > this.marks[2])) { this.reset(); return none('still'); }
       this.a++;
-      this.marks = [this.marks[1], this.marks[2], this.marks[2] + this.dC];
+      this.marks = [this.marks[1], this.marks[2], next];
     }
     const a = this.a;
-    // a clock that leapt past the keyframe it needed next (a frame longer
-    // than an interval) cannot be followed from what was built
-    if (a >= 0 && !this.keys.some((k) => k.j === a + 1)) { this.reset(); return none('passed'); }
     const span = this.marks[1] - this.marks[0];
     const at = Math.min(1, Math.max(0, (clock - this.marks[0]) / span));
 

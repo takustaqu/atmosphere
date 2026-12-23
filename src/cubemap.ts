@@ -34,7 +34,7 @@ export interface CubeFacesOptions {
  * the critical path, or drive {@link AtmosphereRenderer} yourself and let its
  * default asynchronous compile hand you the faces when they are ready.
  *
- * @throws when WebGL isn't available
+ * @throws when WebGL is unavailable or no usable shader can be compiled
  */
 export function renderCubeFaces(
   conditions: Conditions = {},
@@ -49,23 +49,24 @@ export function renderCubeFaces(
     colorSpace: options.colorSpace,
     compile: 'sync',
   });
-  if (!renderer.available) {
-    renderer.dispose({ loseContext: true });
-    throw new Error('atmosphere: WebGL is not available');
-  }
-
-  const state = resolveConditions(conditions);
-  renderer.resize(size, size);
   try {
+    if (!renderer.available) throw new Error('atmosphere: WebGL is not available');
+    const state = resolveConditions(conditions);
+    renderer.resize(size, size);
     return CUBE_FACE_CAMERAS.map((camera) => {
       renderer.render(options.timeSec ?? 0, state, camera);
+      // Sync compilation is lazy. Even the fallback can fail on the first
+      // frame that needs it, leaving an empty buffer instead of a sky.
+      if (!renderer.ready) throw new Error('atmosphere: could not render the skybox face');
       const face = document.createElement('canvas');
       face.width = size;
       face.height = size;
       // copy synchronously, before the drawing buffer can be cleared by
       // compositing. Match the renderer's space, or a wide-gamut bake gets
       // clipped back to sRGB right here
-      face.getContext('2d', { colorSpace: renderer.colorSpace })!.drawImage(source, 0, 0);
+      const ctx = face.getContext('2d', { colorSpace: renderer.colorSpace });
+      if (!ctx) throw new Error('atmosphere: could not create a 2D skybox face');
+      ctx.drawImage(source, 0, 0);
       return face;
     });
   } finally {

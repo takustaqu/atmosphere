@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CACHE_EL0, SOFT_SLOT, SkyCacheScheduler, stackSignature, stateAhead, viewExtent, type CacheFrameInput } from '../src/skycache.js';
-import { resolveConditions } from '../src/state.js';
+import { CUBE_FACE_CAMERAS, resolveConditions } from '../src/state.js';
 
 const frame = (o: Partial<CacheFrameInput> = {}, i = 0, rate = { wind: 0.001, evo: 0.002 }): CacheFrameInput => ({
   sig: [1, 2, 3],
@@ -78,6 +78,27 @@ describe('SkyCacheScheduler', () => {
     }
   });
 
+  it.each(['view', 'panorama'] as const)('skips the nadir and resumes the %s cache above the horizon', region => {
+    const c = new SkyCacheScheduler({ region, frames: 5 });
+    let i = 0;
+    const down = () => c.frame(frame({ camera: CUBE_FACE_CAMERAS[3], width: 360 }, i++));
+    down(); // First sample establishes the clock.
+    // Both starting at the nadir and looking down with a map already in hand.
+    for (let turn = 0; turn < 2; turn++) {
+      const p = down();
+      expect(p.reason).toBe('below');
+      expect(p.show).toBeNull();
+      expect(p.builds).toHaveLength(0);
+      expect(p.size[1]).toBeGreaterThanOrEqual(0);
+      expect(c.bytes).toBeGreaterThanOrEqual(0);
+      const up = c.frame(frame({}, i++));
+      expect(up.reason).toBe('soft');
+      expect(up.size[1]).toBeGreaterThan(0);
+      for (let j = 0; j < 40; j++) c.frame(frame({}, i++));
+      expect(c.frame(frame({}, i++)).reason).toBe('ok');
+    }
+  });
+
   it('starts from the soft map, hands over to keyframe 0, then shows each pair across N frames', () => {
     const N = 10;
     const c = new SkyCacheScheduler({ frames: N });
@@ -129,6 +150,41 @@ describe('SkyCacheScheduler', () => {
       expect(p.show).toBeNull();
       expect(p.builds.length).toBe(0);
     }
+  });
+
+  it.each([1, 150])('keeps a paused pair for %i frames, draws a zoom directly and resumes on motion', pause => {
+    const c = new SkyCacheScheduler({ frames: 10 });
+    let tick = 0;
+    const draw = (i: number, fov = 1) => {
+      const f = frame({}, i);
+      f.clocks.time = tick++ / 30;
+      f.camera.fov = fov;
+      return c.frame(f);
+    };
+    for (let i = 0; i < 60; i++) draw(i);
+    const last = draw(60);
+    expect(last.reason).toBe('ok');
+    for (let i = 0; i < pause; i++) expect(draw(60).show?.a).toBe(last.show!.a);
+    // A new map used to start with a positive interval so small that
+    // adding it to the clock could never reach the next mark.
+    const zoom = draw(60, 1.3);
+    expect(zoom.reason).toBe('still');
+    expect(zoom.show).toBeNull();
+    expect(zoom.builds).toHaveLength(0);
+    expect(draw(61, 1.3).reason).toBe('soft');
+    for (let i = 62; i < 100; i++) draw(i, 1.3);
+    expect(draw(100, 1.3).reason).toBe('ok');
+  });
+
+  it('waits when a real clock step is too small for distinct smoothed marks', () => {
+    const c = new SkyCacheScheduler({ frames: 2 });
+    const tick = (i: number) => c.frame(frame({ clocks: { time: 100, wind: 64, evo: i * 64 * Number.EPSILON } }));
+    tick(0);
+    expect(tick(1).reason).toBe('soft');
+    for (let i = 0; i < 150; i++) tick(1);
+    c.reset();
+    expect(tick(2).reason).toBe('still');
+    expect(tick(20).reason).toBe('soft');
   });
 
   it('draws every column of a keyframe once, in order, across its N frames', () => {
@@ -222,6 +278,18 @@ describe('SkyCacheScheduler', () => {
     t += 3 * N;
     expect(c.frame(frame({}, t)).reason).toBe('passed');
     expect(c.frame(frame({}, ++t)).reason).toBe('soft');
+  });
+
+  it('advances exactly one mark but starts over at the second mark', () => {
+    const at = (i: number) => {
+      const c = new SkyCacheScheduler({ frames: 4 });
+      c.frame(frame({}, 0));
+      c.frame(frame({}, 1));
+      return c.frame(frame({}, i));
+    };
+    expect(at(5).reason).toBe('handover');
+    expect(at(8).reason).toBe('handover');
+    expect(at(9).reason).toBe('passed');
   });
 
   it('goes on showing keyframes while the state eases to another', () => {

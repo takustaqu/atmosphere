@@ -1,12 +1,14 @@
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
-import type { Atmosphere, AtmosphereRenderer, Conditions, resolveConditions } from '../src/index.js';
+import type { Atmosphere, AtmosphereRenderer, Conditions, CUBE_FACE_CAMERAS, renderCubeFaces, resolveConditions } from '../src/index.js';
 import type { AtmosphereCanvasProps } from '../examples/react/index.js';
 
 declare global {
   interface Window {
     Atmosphere: typeof Atmosphere;
     AtmosphereRenderer: typeof AtmosphereRenderer;
+    CUBE_FACE_CAMERAS: typeof CUBE_FACE_CAMERAS;
+    renderCubeFaces: typeof renderCubeFaces;
     resolveConditions: typeof resolveConditions;
     renderSky(id: string, props: AtmosphereCanvasProps): void;
     sky: Atmosphere;
@@ -118,6 +120,79 @@ test.describe('a still frame', () => {
     expect(sizes.intrinsic).toEqual([640, 360, 320, 180]);
     expect(sizes.before).toEqual([320, 180, 160, 90]);
     expect(sizes.after).toEqual([480, 180, 240, 90]);
+  });
+
+  test('excludes padding and borders from the drawing buffer without a resize loop', async ({ page }) => {
+    await open(page, 'no-preference');
+    const sizes = await page.evaluate(async () => {
+      document.querySelector('style')!.remove();
+      const errors: string[] = [];
+      window.addEventListener('error', e => errors.push(e.message));
+      const measure = async (scale: number, box: string) => {
+        const c = document.createElement('canvas');
+        c.width = 640;
+        c.height = 360;
+        c.style.cssText = 'padding:8px; border:2px solid; box-sizing:' + box;
+        document.body.append(c);
+        const sky = new window.Atmosphere(c, { autoStart: false, resolutionScale: scale });
+        for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
+        const size = [c.clientWidth, c.clientHeight, c.width, c.height];
+        sky.dispose({ loseContext: true });
+        c.remove();
+        return size;
+      };
+      return {
+        full: await measure(1, 'content-box'), half: await measure(0.5, 'content-box'),
+        border: await measure(0.5, 'border-box'), errors,
+      };
+    });
+    expect(sizes).toEqual({
+      full: [656, 376, 640, 360], half: [656, 376, 320, 180], border: [656, 376, 320, 180], errors: [],
+    });
+  });
+
+  test('preserves auto height across parent resizes and rounded buffer sizes', async ({ page }) => {
+    await open(page, 'no-preference');
+    const sizes = await page.evaluate(async () => {
+      document.querySelector('style')!.remove();
+      const measure = async (css: string, resolutionScale: number, gradual = false) => {
+        document.body.style.width = '320px';
+        const c = document.createElement('canvas');
+        c.width = 640;
+        c.height = 360;
+        c.style.cssText = css + '; height:auto';
+        document.body.append(c);
+        const sky = new window.Atmosphere(c, { autoStart: false, resolutionScale });
+        const read = async () => {
+          for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+          return [c.clientWidth, c.clientHeight, c.width, c.height];
+        };
+        const before = await read();
+        if (gradual) {
+          for (let w = 321; w < 480; w++) {
+            document.body.style.width = w + 'px';
+            sky.resize();
+          }
+        }
+        document.body.style.width = '480px';
+        const after = await read();
+        sky.dispose({ loseContext: true });
+        c.remove();
+        return [before, after];
+      };
+      return [
+        await measure('max-width:100%', 0.5), await measure('width:100%', 0.55),
+        await measure('max-width:100%', 1), await measure('width:80%;max-width:100%', 1),
+        await measure('width:100%', 1, true),
+      ];
+    });
+    expect(sizes).toEqual([
+      [[320, 180, 160, 90], [480, 270, 240, 135]],
+      [[320, 180, 176, 99], [480, 270, 264, 149]],
+      [[320, 180, 320, 180], [480, 270, 480, 270]],
+      [[256, 144, 256, 144], [384, 216, 384, 216]],
+      [[320, 180, 320, 180], [480, 270, 480, 270]],
+    ]);
   });
 
   test('under reduced motion stays up through a resize', async ({ page }) => {
@@ -446,6 +521,95 @@ test.describe('settling', () => {
       return { ready, said, settled: sky.settled, when: await sky.whenSettled() };
     });
     expect(r).toEqual({ ready: [false], said: [false], settled: false, when: false });
+  });
+});
+
+test.describe('WebGL recovery', () => {
+  test('resolves waiters registered while a stopped canvas has lost its context', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const canvas = document.querySelector('canvas')!;
+      const ext = canvas.getContext('webgl')!.getExtension('WEBGL_lose_context');
+      if (!ext) return null;
+      const reports: boolean[] = [];
+      const sky = new window.Atmosphere(canvas, {
+        autoStart: false, time: 14, weather: 'clear', onSettled: ok => reports.push(ok),
+      });
+      const before = await sky.whenSettled();
+      const event = (name: string) => new Promise<void>(done =>
+        canvas.addEventListener(name, () => done(), { once: true }));
+      const lost = event('webglcontextlost');
+      ext.loseContext();
+      await lost;
+      const during = sky.settled;
+      const waiting = sky.whenSettled();
+      // Let dispatch finish so WebGL permits restoration.
+      await new Promise(done => setTimeout(done, 0));
+      const restored = event('webglcontextrestored');
+      ext.restoreContext();
+      await restored;
+      const after = await waiting;
+      const settled = sky.settled;
+      sky.dispose({ loseContext: true });
+      return { before, during, after, settled, reports };
+    });
+    test.skip(result === null, 'WEBGL_lose_context unavailable');
+    expect(result).toEqual({ before: true, during: false, after: true, settled: true, reports: [true, true] });
+  });
+
+  test('keeps the sky cache available after looking straight down', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(() => {
+      const canvas = document.querySelector('canvas')!;
+      const r = new window.AtmosphereRenderer(canvas, { compile: 'sync', skyCache: true });
+      try {
+        if (!r.skyCache) return null;
+        const gl = canvas.getContext('webgl')!;
+        r.resize(128, 128);
+        const s = window.resolveConditions({ weather: 'fair', time: 14 });
+        const draw = (i: number, down: boolean) => {
+          r.render(i / 30, s, down ? window.CUBE_FACE_CAMERAS[3] : undefined, 41.7 + i * 0.0002, 7.3 + i * 0.001);
+          return r.takeSkyCacheStats()!.reason;
+        };
+        draw(0, true);
+        const nadir = draw(1, true);
+        const error = gl.getError();
+        const resumed = draw(2, false);
+        return { nadir, error, resumed, enabled: r.skyCache };
+      } finally {
+        r.dispose({ loseContext: true });
+      }
+    });
+    test.skip(result === null, 'Sky cache extensions unavailable');
+    expect(result).toEqual({ nadir: 'below', error: 0, resumed: 'soft', enabled: true });
+  });
+
+  test('returns six cubemap faces or throws if even the fallback shader fails', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(() => {
+      const bake = () => window.renderCubeFaces({ weather: 'fair', time: 14 }, { size: 32 });
+      const faces = bake();
+      const lit = faces.some(c => c.getContext('2d')!.getImageData(0, 0, 32, 32).data
+        .some((value, i) => i % 4 !== 3 && value > 0));
+      const proto = WebGLRenderingContext.prototype;
+      const original = proto.getShaderParameter;
+      const failed: WebGLRenderingContext[] = [];
+      proto.getShaderParameter = function (shader, name) {
+        if (name === this.COMPILE_STATUS) { failed.push(this); return false; }
+        return original.call(this, shader, name);
+      };
+      let message = '';
+      try {
+        bake();
+      } catch (e) {
+        message = (e as Error).message;
+      } finally {
+        proto.getShaderParameter = original;
+      }
+      return { count: faces.length, lit, message, released: failed[0]?.isContextLost() };
+    });
+    expect(result).toMatchObject({ count: 6, lit: true, released: true });
+    expect(result.message).toMatch(/skybox face/);
   });
 });
 

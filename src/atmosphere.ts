@@ -19,7 +19,7 @@ import { AtmosphereRenderer, type ProbeOptions } from './renderer.js';
 import { type SkyCacheOptions } from './skycache.js';
 import { qualityOf, resolveQuality, QUALITY_PRESETS, type QualityPreset } from './quality.js';
 import {
-  resolveCamera, resolveConditions,
+  mergeCamera, resolveCamera, resolveConditions,
   type AtmosphereState, type Camera, type Conditions,
 } from './state.js';
 
@@ -179,6 +179,16 @@ export interface AtmosphereOptions extends Conditions {
 const DEFAULT_RESOLUTION_SCALE = () =>
   Math.min(typeof devicePixelRatio === 'number' ? devicePixelRatio : 1, 1.5) * 0.55;
 
+// clientWidth/Height include padding, which never receives any of the image.
+// Measure in layout pixels so a CSS transform does not affect the resolution.
+function contentSize(canvas: HTMLCanvasElement): [number, number] {
+  const css = canvas.ownerDocument?.defaultView?.getComputedStyle(canvas);
+  const px = (s: string) => parseFloat(s) || 0;
+  const x = css ? px(css.paddingLeft) + px(css.paddingRight) : 0;
+  const y = css ? px(css.paddingTop) + px(css.paddingBottom) : 0;
+  return [Math.max(0, Math.round(canvas.clientWidth - x)), Math.max(0, Math.round(canvas.clientHeight - y))];
+}
+
 export class Atmosphere {
   private readonly canvas: HTMLCanvasElement;
   private readonly renderer: AtmosphereRenderer;
@@ -209,6 +219,7 @@ export class Atmosphere {
   // the canvas's own size when CSS gives it none, so the adaptive resolution
   // never reads back a size it set itself and shrinks again
   private readonly fallbackSize: [number, number];
+  private displaySize: [number, number];
   private lastProbe = -Infinity;
   // whether onSettled last said settled, and who is waiting for it to
   private settledSaid = false;
@@ -218,6 +229,9 @@ export class Atmosphere {
   // next tick; a still frame — reduced motion, or a jump() before start() —
   // has no next tick and has to be drawn here or never.
   private readonly onRendererReady = (available: boolean) => {
+    // Ready is reported afresh for each context. A still sky may have had
+    // no frame during the loss to clear the previous context's notification.
+    this.settledSaid = false;
     if (available) this.redrawStill();
     this.opts.onReady?.(available);
     if (available) this.checkSettled();
@@ -261,6 +275,7 @@ export class Atmosphere {
     this.target = resolveConditions(this.conditions);
     this.cam = resolveCamera(options.camera);
     this.fallbackSize = [canvas.width, canvas.height];
+    this.displaySize = this.fallbackSize;
     const adaptive = options.adaptiveResolution;
     if (adaptive) {
       const o = typeof adaptive === 'object' ? adaptive : {};
@@ -274,6 +289,7 @@ export class Atmosphere {
       colorSpace: options.colorSpace,
       onReady: this.onRendererReady,
       onLinked: this.onVariantLinked,
+      isAnimating: () => !!this.raf,
       cloudScale: q.cloudScale,
       rays: options.rays === true ? 1 : options.rays === false ? 0 : options.rays,
       variants: options.variants,
@@ -566,7 +582,7 @@ export class Atmosphere {
   private applyConditions(c: Conditions): void {
     this.conditions = { ...this.conditions, ...c };
     this.target = resolveConditions(this.conditions);
-    if (c.camera) this.cam = resolveCamera({ ...this.cam, ...c.camera });
+    if (c.camera) this.cam = mergeCamera(this.cam, c.camera);
     // a feature the new target brings in gets its variant compiling now,
     // ahead of the transition that will cross its threshold
     this.renderer.prepare(this.target, this.cam);
@@ -577,6 +593,7 @@ export class Atmosphere {
   /** recompute internal resolution from the canvas's displayed size */
   resize(): void {
     const { width, height } = this.canvas;
+    this.displaySize = contentSize(this.canvas);
     this.applySize();
     // a new size has cleared the canvas, and a still frame has no next tick
     if (this.canvas.width !== width || this.canvas.height !== height) this.redrawStill();
@@ -585,24 +602,56 @@ export class Atmosphere {
   private applySize(): void {
     const { canvas } = this;
     const { width, height } = canvas;
-    const intrinsicWidth = canvas.clientWidth === width;
-    const intrinsicHeight = canvas.clientHeight === height;
     const [w, h] = this.fullSize();
     const g = this.resolution;
     this.renderer.resize(Math.max(1, Math.round(w * g)), Math.max(1, Math.round(h * g)));
-    // An auto-sized canvas follows its drawing buffer. Preserve only dimensions
-    // that actually followed the resize, so responsive CSS keeps working.
-    const followsWidth = intrinsicWidth && width !== canvas.width && canvas.clientWidth === canvas.width;
-    const followsHeight = intrinsicHeight && height !== canvas.height && canvas.clientHeight === canvas.height;
-    if (followsWidth) canvas.style.width = this.fallbackSize[0] + 'px';
-    if (followsHeight) canvas.style.height = this.fallbackSize[1] + 'px';
+    if (width === canvas.width && height === canvas.height) return;
+
+    // max-width can constrain the original intrinsic width, then let a smaller
+    // drawing buffer shrink the layout. Look for the change after resizing.
+    const [beforeW, beforeH] = this.displaySize;
+    const [afterW, afterH] = contentSize(canvas);
+    if (!beforeW || !beforeH) return;
+    const css = canvas.ownerDocument?.defaultView?.getComputedStyle(canvas);
+    if (!css) return;
+    // At scale 1 the rounded measurements can agree even as the natural
+    // ratio drifts with every pixel of a parent resize. Typed OM distinguishes
+    // auto from percentage sizes that must keep following the parent.
+    const sizes = canvas.computedStyleMap?.();
+    const autoW = String(sizes?.get('width')) === 'auto';
+    const autoH = String(sizes?.get('height')) === 'auto';
+    const capped = (css.maxWidth !== 'none' && beforeW < this.fallbackSize[0])
+      || (css.maxHeight !== 'none' && beforeH < this.fallbackSize[1]);
+    const intrinsic = capped && autoW && autoH;
+    const changedRatio = canvas.width * this.fallbackSize[1] !== canvas.height * this.fallbackSize[0];
+    const preserveRatio = changedRatio && (autoW || autoH || !sizes);
+    if (!intrinsic && !preserveRatio && beforeW === afterW && beforeH === afterH) return;
+    const followsWidth = intrinsic || (beforeW !== afterW && afterW === canvas.width);
+    const followsHeight = intrinsic || (beforeH !== afterH && afterH === canvas.height);
+    const borderBox = css.boxSizing === 'border-box';
+    const naturalW = this.fallbackSize[0] + (borderBox ? canvas.offsetWidth - afterW : 0);
+    const naturalH = this.fallbackSize[1] + (borderBox ? canvas.offsetHeight - afterH : 0);
+    // Integer rounding can change the natural ratio even when CSS already
+    // sets one dimension, e.g. width:100% with height:auto.
+    // A padded border box has a different ratio at each constrained size.
+    const padded = naturalW !== this.fallbackSize[0] || naturalH !== this.fallbackSize[1];
+    if ((!padded || (!capped && followsWidth && followsHeight))
+      && css.aspectRatio?.startsWith('auto') && naturalW && naturalH) {
+      canvas.style.aspectRatio = naturalW + ' / ' + naturalH;
+    }
+    if (followsWidth && followsHeight) {
+      // Leave one axis automatic so CSS constraints can still scale both.
+      if (css.maxHeight !== 'none' && css.maxWidth === 'none') canvas.style.height = naturalH + 'px';
+      else canvas.style.width = naturalW + 'px';
+    } else if (followsWidth) canvas.style.width = naturalW + 'px';
+    else if (followsHeight) canvas.style.height = naturalH + 'px';
   }
 
   /** the internal size at the configured resolutionScale, before any adaptive reduction */
   private fullSize(): [number, number] {
     const scale = this.opts.resolutionScale ?? DEFAULT_RESOLUTION_SCALE();
-    const w = this.canvas.clientWidth || this.fallbackSize[0];
-    const h = this.canvas.clientHeight || this.fallbackSize[1];
+    const w = this.displaySize[0] || this.fallbackSize[0];
+    const h = this.displaySize[1] || this.fallbackSize[1];
     return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
   }
 

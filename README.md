@@ -258,7 +258,7 @@ It returns 6 square 2D canvases in `CUBE_FACE_CAMERAS` order (+X east, -X west,
 +Y zenith, -Y nadir, +Z north, -Z south), ready for `drawImage`, `toDataURL`, or
 uploading as cube-map faces. It creates and disposes a throwaway WebGL context
 per call, so it's for baking on a scene change, not for calling every frame
-(it throws when WebGL isn't available).
+(it throws if WebGL is unavailable or even the fallback shader fails to compile).
 
 Each face is drawn as a frame is, lens and all: give the conditions
 `lens: { droplets: false, flare: false, vignette: false }` for a skybox with

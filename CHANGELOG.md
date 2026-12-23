@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.2 — Unreleased
+
+- Prevented a sky cache lockup after zooming with the clouds paused. Looking straight down now skips the cache until the sky comes back into view.
+- Kept canvas padding out of the drawing buffer and preserved automatic height when a parent constrains the canvas width.
+- Drew the complete thunderstorm for still frames, including reduced motion, even when the final shader links immediately after the first paint.
+- Fixed `whenSettled()` waiting indefinitely across WebGL context loss and restoration with the render loop stopped.
+- Fixed polarizer interpolation across negative angles and preserved defaults for undefined animation and camera settings.
+- Made `renderCubeFaces()` throw and release its context if even the fallback shader fails to compile.
+
 ## 0.15.1 — 2026-12-12
 
 - Kept intrinsically sized canvases from shrinking on every resize and preserved responsive CSS sizing.
