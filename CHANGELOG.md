@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.15.2 — Unreleased
+## 0.15.2 — 2026-12-27
 
 - Protected programs in use during tower crossfades and kept a direct draw available when resizing a cached sky. Immediate cuts invalidate old cloud maps.
 - Fixed fractional padding and constrained canvas sizing, and let small adaptive buffers recover after rounding both axes.
