@@ -7,6 +7,17 @@
 import { CACHE_BITS, CACHE_BUILD, NO_ANVIL_OR_LENTICULAR, FEATURE, FEATURE_DEFINES } from '../features.js';
 import { FRAG } from './sky.js';
 
+/** Canonical identity for programs that compile to identical GLSL. */
+export function programKey(key: number): number {
+  // Keep the established program layout for a tower behind other layers.
+  // Removing only the unused cumulus block there regressed thunderstorm GPU
+  // time on Metal. A bare tower still drops both plane-cloud blocks, and a
+  // sky without a tower specializes them independently. Their runtime gates
+  // stay in place, so this changes neither the clouds nor their thresholds.
+  return (key & FEATURE.CB) && (key & FEATURE.CLOUD_LAYERS)
+    ? key | FEATURE.CUMULUS : key;
+}
+
 /**
  * How `vnoise` reads the lattice, decided per context.
  *
@@ -25,13 +36,7 @@ import { FRAG } from './sky.js';
  */
 export function fragSource(explicitLod: boolean, split: boolean, key: number, motion = false): string {
   let defines = key & NO_ANVIL_OR_LENTICULAR ? '#define NO_ANVIL_OR_LENTICULAR\n' : '';
-  // Keep the established program layout for a tower behind other layers.
-  // Removing only the unused cumulus block there regressed thunderstorm GPU
-  // time on Metal. A bare tower still drops both plane-cloud blocks, and a
-  // sky without a tower specializes them independently. Their runtime gates
-  // stay in place, so this changes neither the clouds nor their thresholds.
-  const compiledKey = (key & FEATURE.CB) && (key & FEATURE.CLOUD_LAYERS)
-    ? key | FEATURE.CUMULUS : key;
+  const compiledKey = programKey(key);
   for (const [bit, name] of FEATURE_DEFINES) if (compiledKey & bit) defines += `#define ${name}\n`;
   // an #extension directive has to precede every non-preprocessor token
   return (explicitLod

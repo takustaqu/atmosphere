@@ -85,11 +85,12 @@ export class ResolutionGovernor {
    * @param times      GPU times of finished frames, with the pixels each drew
    * @param fullPixels how many pixels a frame has at scale 1
    * @param now        a clock in ms (performance.now())
+   * @param drawnPixels actual size at the current scale after rounding both axes
    */
-  update(times: readonly GpuTime[], fullPixels: number, now: number): number {
+  update(times: readonly GpuTime[], fullPixels: number, now: number, drawnPixels?: number): number {
     // the size this scale draws at; a new one (this governor's change, or the
     // canvas resized under it) starts the measurement over
-    const expected = fullPixels * this.scale * this.scale;
+    const expected = drawnPixels ?? fullPixels * this.scale * this.scale;
     if (Math.abs(expected - this.expected) > this.expected * 0.03) {
       this.expected = expected;
       this.samples = [];

@@ -30,7 +30,7 @@ import { parheliaAmounts, parheliaRects, parheliaShape } from './parhelia.js';
 import { hasVisibleScenery } from './scenery.js';
 import { SOFT_SLOT, SkyCacheScheduler, stackSignature, stateAhead, type CacheBuild, type Keyframe as CacheKeyframe, type SkyCacheOptions } from './skycache.js';
 import { MORPH_FRAG } from './shaders/morph.js';
-import { fragSource } from './shaders/variants.js';
+import { fragSource, programKey } from './shaders/variants.js';
 import { VERT } from './shaders/vert.js';
 import { TURRET_ROWS, TURRET_SLOTS, feedsAnvil, stormAmount, turretTable } from './storm.js';
 import { CUBE_FACE_CAMERAS, DEFAULT_CAMERA, type AtmosphereState, type Camera } from './state.js';
@@ -390,7 +390,11 @@ export class AtmosphereRenderer {
   private variants = new Map<number, Variant>();
   private readonly maxVariants: number;
   private readonly prefetchWaiters = new Set<() => void>();
+  // Always a direct program. A cache composite alone cannot draw a resized frame.
   private current: Variant | null = null;
+  private inFrame = false;
+  private cloudEvents: CloudTargetEvent[] = [];
+  private prepared = -1;
   private wanted = 0;
   private frame = 0;
   // how far the snow has come along its way, integrated along snowVelocity;
@@ -564,6 +568,10 @@ export class AtmosphereRenderer {
     if (!this.ready) return false;
     if (this.fadeBegan > 0 && this.opts.isAnimating?.() !== false
       && performance.now() - this.fadeBegan < FIRST_PAINT_FADE_MS) return false;
+    // A refused feature may still be waiting for its bare fallback to link.
+    const base = this.variants.get(0);
+    if (base && !base.linked && !base.speculative && !base.failed
+      && (this.variants.get(this.wanted)?.failed || this.variants.get(this.prepared)?.failed)) return false;
     if (!this.linkQueue.length && !this.hasForegroundLinks()) return true;
     for (const k of this.programsFor(s)) {
       const v = this.variants.get(k);
@@ -620,7 +628,18 @@ export class AtmosphereRenderer {
    * variant it needs has linked.
    */
   get cumulonimbus(): CumulonimbusMode { return this.cbMode; }
-  set cumulonimbus(v: CumulonimbusMode) { this.cbMode = cbModeOf(v); }
+  set cumulonimbus(v: CumulonimbusMode) {
+    const mode = cbModeOf(v);
+    if (this.cbMode !== mode) this.resetSkyCache();
+    this.cbMode = mode;
+  }
+
+  /** Invalidate interpolated cloud keyframes after an instantaneous scene cut. */
+  resetSkyCache(): void {
+    this.sky?.reset();
+    this.skyKeys = [];
+    this.skyPrev = null;
+  }
 
   private get usesSharedProgram(): boolean {
     return this.opts.variants === false || this.opts.variants === 'shared';
@@ -656,7 +675,7 @@ export class AtmosphereRenderer {
       if (!(ks[0].key & FEATURE.CB)) return [{ key: all, share: 1 }];
       for (const k of ks) k.key = (features & ~FEATURE.CBVOL) | (k.key & FEATURE.CBVOL);
     }
-    for (const k of ks) k.key |= sp;
+    for (const k of ks) k.key = programKey(k.key | sp);
     // and the light from behind only in a view it can be seen in (see
     // backlitInView) — not under the 2D tower, whose lobes' cast shadows
     // take a share of it however far round the sun is, nor in the one
@@ -699,6 +718,7 @@ export class AtmosphereRenderer {
     this.variants = new Map();
     this.linkQueue = [];
     this.firstPaint = -1;
+    this.prepared = this.wantedVol = -1;
     this.linkBegan = 0;
     this.fadeBegan = 0;
     this.lastFrame = 0;
@@ -819,7 +839,18 @@ export class AtmosphereRenderer {
     }
     // (what the first frame will ask for: without the parhelia, drawn apart)
     if (this.current === null) this.wanted = keys[0];
-    keys.forEach((key, i) => { if (i === 0) this.ensure(key); else this.ensureLater(key); });
+    this.prepared = keys[0];
+    const primary = this.ensure(keys[0]);
+    // A failure remembered from an earlier request may not have needed
+    // the fallback at the time. There may be no animation loop to ask again.
+    if (primary?.failed && this.gl) this.onVariantFailed(primary);
+    for (let i = 1; i < keys.length; i++) this.ensureLater(keys[i]);
+    // A series of quick scene changes can leave support programs queued
+    // for older skies. Let the latest request settle before servicing them.
+    if (this.linkQueue.length > 1) {
+      this.linkQueue = this.linkQueue.filter(k => keys.includes(k))
+        .concat(this.linkQueue.filter(k => !keys.includes(k)));
+    }
   }
 
   private viewKeys(s: AtmosphereState, camera: Camera, evolution: number): number[] {
@@ -944,7 +975,9 @@ export class AtmosphereRenderer {
     }
     const gl = this.gl;
     if (!gl) return null;
-    if (!speculative) this.trimVariants(this.maxVariants - 1);
+    // Selecting a second pass can still need the first pass (or its stand-in).
+    // Reclaim at the end of a draw, once every borrowed program has been used.
+    if (!speculative && !this.inFrame) this.trimVariants(this.maxVariants - 1);
     const compile = (type: number, src: string): WebGLShader | null => {
       const sh = gl.createShader(type);
       if (!sh) return null;
@@ -1275,7 +1308,7 @@ export class AtmosphereRenderer {
    */
   private onVariantFailed(v: Variant): void {
     if (v.key !== 0) {
-      if (v.key === this.wanted && !this.reportedReady) {
+      if (v.key === this.wanted || v.key === this.prepared) {
         this.ensure(0);
         // The fallback may already have linked while this variant was pending.
         this.checkReady();
@@ -1341,6 +1374,31 @@ export class AtmosphereRenderer {
     windOff = 0,
     evo = 0,
   ): void {
+    if (!this.gl || this.lost) return;
+    this.inFrame = true;
+    try {
+      this.renderScene(timeSec, s, camera, windOff, evo);
+    } finally {
+      this.finishFrame();
+    }
+  }
+
+  private finishFrame(): void {
+    this.inFrame = false;
+    if (this.variants.size > this.maxVariants) this.trimVariants(this.maxVariants);
+    // Notify only after both passes and all target swaps have finished. The
+    // listener may change the budget, render another frame or dispose us.
+    if (this.cloudEvents.length) {
+      const events = this.cloudEvents, notify = this.onCloudTarget;
+      this.cloudEvents = [];
+      for (const event of events) {
+        if (!this.gl || this.lost || notify !== this.onCloudTarget) break;
+        notify?.(event);
+      }
+    }
+  }
+
+  private renderScene(timeSec: number, s: AtmosphereState, camera: Camera, windOff: number, evo: number): void {
     this.advanceSnow(timeSec, s.wind);
     this.evoNow = evo;
     const passes = this.passes(s, camera, this.canvas.width / Math.max(1, this.canvas.height));
@@ -1431,7 +1489,13 @@ export class AtmosphereRenderer {
     timeSec: number, s: AtmosphereState, camera: Camera, windOff: number, evo: number,
   ): boolean {
     const sky = this.sky!;
-    const no = (reason: string): boolean => { sky.reset(); this.skyReason = reason; this.skyMix = -1; return false; };
+    const no = (reason: string): boolean => {
+      sky.reset();
+      if (reason !== 'compiling') this.skyKeys = [];
+      this.skyReason = reason;
+      this.skyMix = -1;
+      return false;
+    };
     // (the 'auto' tower's crossfade band is two programs' frames laid one
     // over the other; a cache for each would be twice the memory for the
     // band's sake alone)
@@ -1491,7 +1555,6 @@ export class AtmosphereRenderer {
       const vd = rects.length ? this.ensure(kd) : null;
       if (vd?.linked) {
         this.drawComposite(gl, vd, a, b, mix, timeSec, s, camera, windOff, evo, rects);
-        this.current = vc;
       }
     }
     return true;
@@ -1797,6 +1860,7 @@ export class AtmosphereRenderer {
     const ks = this.keysFor(s, camera, aspect);
     // (the parhelia are drawn on their own over the frame: see drawParhelia)
     if (ks.length === 1 && this.parheliaApart(s)) ks[0].key &= ~FEATURE.PARHELIA;
+    const passes = this.selectPasses(ks);
     // (a view that leaves the light from behind out has the variants that
     // carry it compiling behind it, for when it turns toward the sun: drawn
     // for this view while they link, they draw the same picture, but the
@@ -1805,21 +1869,24 @@ export class AtmosphereRenderer {
       const whole = this.keysFor(s);
       whole.forEach((k, i) => { if (k.key !== ks[i]?.key) this.ensureLater(k.key); });
     }
+    return this.gl ? passes : null;
+  }
+
+  private selectPasses(ks: { key: number; share: number }[]): { v: Variant; share: number }[] | null {
     if (ks.length === 1) {
       this.wantedVol = -1;
       const v = this.pick(ks[0].key);
       return v ? this.firstPaintFade(v) ?? [{ v, share: 1 }] : null;
     }
     const [a, b] = ks;
-    this.wantedVol = b.key;
+    // Protect both keys. The dominant one controls readiness.
+    this.wanted = b.share >= 0.5 ? b.key : a.key;
+    this.wantedVol = b.share >= 0.5 ? a.key : b.key;
     const ready = (key: number): Variant | null => {
       const v = this.ensure(key);
       return v?.linked ? v : this.standIn(key);
     };
     const va = ready(a.key), vb = ready(b.key);
-    // (wanted: the tower with the larger share, which is what a frame drawn
-    // with one alone would take — and what says ready)
-    this.wanted = b.share >= 0.5 ? b.key : a.key;
     if (va && vb) return [{ v: va, share: 1 }, { v: vb, share: b.share }];
     const v = va ?? vb ?? this.pick(this.wanted);
     return v ? [{ v, share: 1 }] : null;
@@ -2009,6 +2076,8 @@ export class AtmosphereRenderer {
       const limit = gl.getParameter?.(gl.MAX_TEXTURE_SIZE);
       if (limit && (w > limit || h > limit)) continue;
       if (this.cloudSpare) this.evictCloudTarget(gl, this.cloudSpare);
+      // evict can invoke user code that replaces the reservation or context.
+      if (this.gl !== gl || this.lost || this.cloudSpare || w * h * 8 > this.cloudBudget) return;
       this.cloudSpare = this.createCloudTarget(gl, w, h, true);
       this.noteCloudTarget(this.cloudSpare ? 'allocate' : 'failed', w, h);
       return;
@@ -2101,11 +2170,14 @@ export class AtmosphereRenderer {
   }
 
   private noteCloudTarget(action: CloudTargetEvent['action'], width: number, height: number): void {
+    if (!this.onCloudTarget) return;
     const spare = this.cloudSpare;
-    this.onCloudTarget?.({
+    const event = {
       action, width, height, bytes: width * height * 8,
       cachedBytes: spare ? spare.w * spare.h * 8 : 0, budgetBytes: this.cloudBudget,
-    });
+    };
+    if (this.inFrame) this.cloudEvents.push(event);
+    else this.onCloudTarget(event);
   }
 
   /** On context loss, forget the dead handles without calling the driver. */
@@ -2155,6 +2227,24 @@ export class AtmosphereRenderer {
     windOff = 0,
     evo = 0,
     options: ProbeOptions = {},
+  ): LightMeasurement | null {
+    if (!this.gl || this.lost) return null;
+    // Sample snow at the requested time without advancing the render clock.
+    const at = this.snowAt, run = this.snowRun, vel = this.snowVel;
+    this.advanceSnow(timeSec, s.wind);
+    this.inFrame = true;
+    try {
+      return this.measureLight(timeSec, s, camera, windOff, evo, options);
+    } finally {
+      this.snowAt = at;
+      this.snowRun = run;
+      this.snowVel = vel;
+      this.finishFrame();
+    }
+  }
+
+  private measureLight(
+    timeSec: number, s: AtmosphereState, camera: Camera, windOff: number, evo: number, options: ProbeOptions,
   ): LightMeasurement | null {
     const [cols, rows] = options.grid ?? [8, 6];
     const layout = probeLayout(cols, rows, options.environment ?? true);
@@ -2220,7 +2310,7 @@ export class AtmosphereRenderer {
    */
   private bind(v: Variant, timeSec: number, s: AtmosphereState, windOff: number, evo: number): void {
     const gl = this.gl!;
-    this.current = v;
+    if (!(v.key & CACHE_BITS)) this.current = v;
     v.used = ++this.frame;
     this.u = v.u;
     // bind every frame rather than only at init: another renderer sharing this
@@ -2306,7 +2396,11 @@ export class AtmosphereRenderer {
     this.freeProbe(gl);
     const tex = gl.createTexture();
     const fbo = gl.createFramebuffer();
-    if (!tex || !fbo) return false;
+    if (!tex || !fbo) {
+      if (tex) gl.deleteTexture(tex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      return false;
+    }
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, layout.width, layout.height, 0,
       gl.RGBA, gl.UNSIGNED_BYTE, null);

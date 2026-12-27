@@ -10,6 +10,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -267,6 +268,80 @@ describe('shader prefetch', () => {
     renderer.dispose();
   });
 
+  it('uses the last prefetched view before its whole-sky support takes a slot', async () => {
+    const { renderer, driver, controller } = mounted();
+    for (const { state } of sequence.slice(0, 6)) {
+      renderer.prepare(state);
+      await vi.advanceTimersByTimeAsync(16);
+      renderer.render(0, state);
+    }
+    const warm = renderer.prefetchStates([{ state: fair, camera: away, evolution: 0, seconds: 0 }], controller.signal);
+    await vi.advanceTimersByTimeAsync(80);
+    await warm;
+    expect(driver.programs).toBe(8);
+    renderer.render(1, fair, away);
+    expect(driver.draws.at(-1)).toBe(8);
+    expect(driver.deleted).not.toContain(8);
+    expect(driver.programs).toBe(9);
+    renderer.dispose();
+  });
+
+  it('keeps both tower passes alive when entering the crossfade at capacity', () => {
+    const tower = (distance: number) => resolveConditions({
+      time: 2, weather: { clouds: { cumulonimbus: 1 }, features: { distance } },
+    });
+    const { renderer, driver } = mounted(8, tower(0.3));
+    for (let i = 0; i < 7; i++) {
+      const { state } = forecast(i);
+      renderer.prepare(state);
+      vi.advanceTimersByTime(16);
+      renderer.render(0, state);
+    }
+    expect(driver.programs).toBe(8);
+    renderer.render(1, tower(0.49));
+    expect(driver.draws.at(-1)).toBe(1);
+    expect(driver.deleted).not.toContain(1);
+    vi.advanceTimersByTime(16);
+    renderer.render(2, tower(0.49));
+    expect(driver.draws.slice(-2)).toEqual([1, 9]);
+    expect(driver.programs).toBe(9);
+    renderer.dispose();
+  });
+
+  it('shares the same compiled tower with and without a cumulus layer', () => {
+    const mixed = (cumulus: number) => resolveConditions({
+      time: 2, weather: { clouds: { cumulonimbus: 0.5, stratus: 0.45, cumulus }, features: { distance: 0.2 } },
+    });
+    const { renderer, driver } = mounted(8, mixed(0));
+    const before = driver.programs;
+    renderer.prepare(mixed(0.1), DEFAULT_CAMERA);
+    renderer.render(1, mixed(0.1));
+    vi.advanceTimersByTime(80);
+    expect(driver.programs).toBe(before);
+    renderer.dispose();
+  });
+
+  it('stops protecting the previous cloud cache once the sky clears', () => {
+    const driver = surface({ halfFloat: true });
+    const renderer = new AtmosphereRenderer(driver.canvas, { skyCache: { motion: false } });
+    renderer.prepare(fair, DEFAULT_CAMERA);
+    vi.advanceTimersByTime(250);
+    renderer.render(0, fair);
+    const lap = () => {
+      for (let i = 0; i < 7; i++) {
+        const { state } = forecast(i);
+        renderer.prepare(state);
+        vi.advanceTimersByTime(16);
+        renderer.render(1, state);
+      }
+    };
+    lap();
+    const warm = driver.programs;
+    lap();
+    expect(driver.programs).toBe(warm);
+    renderer.dispose();
+  });
+
   it('lets a live frame retry even a failed prediction of the bare program', async () => {
     const { renderer, driver, controller, onReady, onLinked } = mounted(8, forecast(1).state);
     driver.failed.add(2);
@@ -326,5 +401,131 @@ describe('shader prefetch', () => {
     renderer.render(1, forecast(10).state);
     expect(driver.draws.at(-1)).toBe(10);
     renderer.dispose();
+  });
+});
+
+describe('immediate scene changes', () => {
+  const a = { weather: 'clear', ground: 'sea' } as const;
+  const b = { ground: undefined, celestial: { aurora: 0.75 } };
+
+  it('reports settlement only after drawing the restored scene', () => {
+    const driver = surface();
+    const seen: number[][] = [];
+    const sky = new Atmosphere(driver.canvas, {
+      time: 12, weather: 'clear', autoStart: false,
+      onSettled: () => seen.push([sky.state.timeOfDay, driver.draws.length]),
+    });
+    sky.jump();
+    vi.advanceTimersByTime(32);
+    sky.jump({ time: 21, weather: 'rain' });
+    sky.jump({ time: 12, weather: 'clear' });
+    expect(seen).toEqual([[12, 1], [12, 3]]);
+    sky.dispose();
+  });
+
+  it('resolves both waiters when a previously refused sky is wanted again', async () => {
+    const driver = surface();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sky = new Atmosphere(driver.canvas, { ...a, autoStart: false });
+    driver.held.add(1);
+    driver.failed.add(2);
+    sky.set(b);
+    sky.set({ ...a, celestial: undefined });
+    vi.advanceTimersByTime(32);
+    sky.set(b);
+    driver.held.clear();
+    const settled = sky.whenSettled();
+    const warmed = sky.prefetchFrames([{ seconds: 0, conditions: { polarizer: 'strong' } }], new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(sky.ready).toBe(true);
+    await expect(settled).resolves.toBe(true);
+    await warmed;
+    sky.dispose();
+  });
+
+  it.each([false, true])('waits for the actual fallback result (failed = %s)', async failed => {
+    const driver = surface();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sky = new Atmosphere(driver.canvas, { ...a, autoStart: false });
+    sky.jump();
+    vi.advanceTimersByTime(32);
+    driver.failed.add(2);
+    driver.held.add(3);
+    if (failed) driver.failed.add(3);
+    sky.jump(b);
+    const notify = vi.fn();
+    void sky.whenSettled().then(notify);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(notify).not.toHaveBeenCalled();
+    driver.held.clear();
+    await vi.advanceTimersByTimeAsync(32);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(!failed);
+    sky.dispose();
+  });
+});
+
+describe('cached frames and measurements', () => {
+  it('keeps a direct program for a resize while a cached scene is linking', () => {
+    const driver = surface({ halfFloat: true });
+    const r = new AtmosphereRenderer(driver.canvas, { skyCache: { motion: false, frames: 4 } });
+    const current = resolveConditions({ time: 14, weather: { clouds: { cumulus: 0.4 } } });
+    r.prepare(current, DEFAULT_CAMERA);
+    vi.advanceTimersByTime(250);
+    for (let i = 0; i < 50; i++) r.render(i * 0.016, current, DEFAULT_CAMERA, 41.7 + i * 0.0002, 7.3 + i * 0.0002);
+    expect(r.takeSkyCacheStats()?.reason).toBe('ok');
+    const sea = resolveConditions({ time: 14, weather: { clouds: { cumulus: 0.4 } }, ground: 'sea' });
+    r.prepare(sea, DEFAULT_CAMERA);
+    r.resize(640, 360);
+    const before = driver.draws.length;
+    r.render(0.8, sea, DEFAULT_CAMERA, 41.71, 7.31);
+    expect(r.ready).toBe(true);
+    expect(driver.draws.length).toBeGreaterThan(before);
+    expect(driver.draws.at(-1)).toBe(driver.draws[0]);
+    r.dispose();
+  });
+
+  it('invalidates cached clouds on an immediate cut', () => {
+    const driver = surface({ halfFloat: true });
+    const reset = vi.spyOn(AtmosphereRenderer.prototype, 'resetSkyCache');
+    const sky = new Atmosphere(driver.canvas, {
+      autoStart: false, skyCache: { motion: false }, weather: { clouds: { cumulus: 0.4 } },
+    });
+    vi.advanceTimersByTime(250);
+    sky.jump({ weather: { clouds: { cumulus: 0.6 } } });
+    expect(reset).toHaveBeenCalledOnce();
+    reset.mockRestore();
+    sky.dispose();
+  });
+
+  it('deletes the texture when the probe cannot create a framebuffer', () => {
+    const driver = surface({ parallel: false });
+    const r = new AtmosphereRenderer(driver.canvas, { compile: 'sync' });
+    const gl = driver.canvas.getContext('webgl')!;
+    const texture = {} as WebGLTexture;
+    gl.createTexture = () => texture;
+    // DOM declarations omit the null returned on driver allocation failure.
+    Object.assign(gl, { createFramebuffer: () => null });
+    gl.deleteTexture = vi.fn();
+    expect(r.probe(1, resolveConditions({}))).toBeNull();
+    expect(gl.deleteTexture).toHaveBeenCalledWith(texture);
+    r.dispose();
+  });
+
+  it('measures the snow phase at the requested time without moving the frame clock', () => {
+    const driver = surface({ parallel: false });
+    const r = new AtmosphereRenderer(driver.canvas, { compile: 'sync' });
+    const gl = driver.canvas.getContext('webgl')!;
+    const state = resolveConditions({ weather: 'snow' });
+    let phase = 0;
+    gl.getUniformLocation = (_, name) => name === 'u_snowRun' ? {} : null;
+    gl.uniform1f = (_, value) => { phase = value; };
+    for (const t of [125, 250]) {
+      r.probe(t, state);
+      const measured = phase;
+      r.render(t, state);
+      expect(measured).toBeGreaterThan(0);
+      expect(phase).toBe(measured);
+    }
+    r.dispose();
   });
 });

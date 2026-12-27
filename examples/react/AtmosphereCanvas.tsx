@@ -6,7 +6,7 @@
 // file and rewriting it is the fastest path.
 
 import { useEffect, useRef, useState } from 'react';
-import { Atmosphere, type AtmosphereOptions, type Conditions } from '../../src/index.js';
+import { Atmosphere, resolveCamera, type AtmosphereOptions, type Conditions } from '../../src/index.js';
 
 // value equality for condition props (plain data: primitives, Date, arrays,
 // plain objects). Conditions are usually written as inline literals —
@@ -125,11 +125,13 @@ export function AtmosphereCanvas({
   const ground = useStableValue(groundProp);
   const sunset = useStableValue(sunsetProp);
   const sun = useStableValue(sunProp);
-  const camera = useStableValue(cameraProp);
+  // React props describe the whole view. Removed fields return to defaults.
+  const camera = useStableValue(resolveCamera(cameraProp));
   const conditions: EveryCondition = {
     time, location, weather, filter, tone, polarizer, celestial, lens, particles, ground, scenery, sunset, sun, camera,
   };
 
+  const applied = useRef(conditions);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const skyRef = useRef<Atmosphere | null>(null);
   // The shader compiles off the main thread, so the canvas is blank for the
@@ -152,6 +154,7 @@ export function AtmosphereCanvas({
     if (!canvas) return;
     const sky = new Atmosphere(canvas, {
       ...initRef.current,
+      autoStart: false,
       onReady: setReady,
       onLight: (light) => onLightRef.current?.(light),
     });
@@ -163,6 +166,8 @@ export function AtmosphereCanvas({
   }, []);
 
   useEffect(() => {
+    if (applied.current === conditions) return;
+    applied.current = conditions;
     skyRef.current?.set(conditions);
   }, [time, location, weather, filter, tone, polarizer, celestial, lens, particles, ground, scenery, sunset, sun, camera]);
 
@@ -179,6 +184,7 @@ export function AtmosphereCanvas({
     <canvas
       className={['atmo-canvas', enabled && ready ? null : 'atmo-off', className]
         .filter(Boolean).join(' ')}
+      style={{ transitionDuration: Math.max(0, fadeMs) + 'ms' }}
       ref={canvasRef}
       aria-hidden="true"
     />

@@ -55,6 +55,34 @@ function surface(budget?: number) {
 }
 
 describe('cloud targets', () => {
+  it.each(['dispose', 'disable'])('honors %s from an eviction listener during reservation', action => {
+    const { renderer, gl } = surface();
+    renderer.setCloudTargetCache(bytes(180), event => {
+      if (event.action !== 'evict') return;
+      if (action === 'dispose') renderer.dispose();
+      else renderer.setCloudTargetCache(0);
+    });
+    renderer.prepareCloudTargets([[120, 60]]);
+    renderer.prepareCloudTargets([[180, 60]]);
+    expect(gl.texImage2D).toHaveBeenCalledTimes(1);
+    renderer.dispose();
+    expect(gl.deleteTexture.mock.calls.length).toBe(gl.createTexture.mock.calls.length);
+    expect(gl.deleteFramebuffer.mock.calls.length).toBe(gl.createFramebuffer.mock.calls.length);
+  });
+
+  it('finishes both passes before notifying a listener that disposes the renderer', () => {
+    const { renderer, gl, draw } = surface();
+    renderer.setCloudTargetCache(bytes(180), event => {
+      if (event.action === 'allocate') {
+        expect(gl.drawArrays).toHaveBeenCalledTimes(2);
+        renderer.dispose();
+      }
+    });
+    draw(160);
+    expect(renderer.available).toBe(false);
+    expect(gl.deleteTexture.mock.calls.length).toBe(gl.createTexture.mock.calls.length);
+  });
+
   it.each([undefined, 0, -1, NaN, Infinity])('keeps no spare on budget %s', budget => {
     const { renderer, draw, gl, events } = surface(budget);
     draw(160);

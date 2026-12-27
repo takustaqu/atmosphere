@@ -10,6 +10,7 @@ declare global {
     CUBE_FACE_CAMERAS: typeof CUBE_FACE_CAMERAS;
     renderCubeFaces: typeof renderCubeFaces;
     resolveConditions: typeof resolveConditions;
+    enableLinkPolling(gl: WebGLRenderingContext): void;
     renderSky(id: string, props: AtmosphereCanvasProps): void;
     sky: Atmosphere;
   }
@@ -128,11 +129,11 @@ test.describe('a still frame', () => {
       document.querySelector('style')!.remove();
       const errors: string[] = [];
       window.addEventListener('error', e => errors.push(e.message));
-      const measure = async (scale: number, box: string) => {
+      const measure = async (scale: number, box: string, padding = 8) => {
         const c = document.createElement('canvas');
         c.width = 640;
         c.height = 360;
-        c.style.cssText = 'padding:8px; border:2px solid; box-sizing:' + box;
+        c.style.cssText = 'padding:' + padding + 'px; border:2px solid; box-sizing:' + box;
         document.body.append(c);
         const sky = new window.Atmosphere(c, { autoStart: false, resolutionScale: scale });
         for (let i = 0; i < 5; i++) await new Promise(requestAnimationFrame);
@@ -143,11 +144,12 @@ test.describe('a still frame', () => {
       };
       return {
         full: await measure(1, 'content-box'), half: await measure(0.5, 'content-box'),
-        border: await measure(0.5, 'border-box'), errors,
+        border: await measure(0.5, 'border-box'), fractional: await measure(1, 'content-box', 1.25), errors,
       };
     });
     expect(sizes).toEqual({
-      full: [656, 376, 640, 360], half: [656, 376, 320, 180], border: [656, 376, 320, 180], errors: [],
+      full: [656, 376, 640, 360], half: [656, 376, 320, 180], border: [656, 376, 320, 180],
+      fractional: [643, 363, 640, 360], errors: [],
     });
   });
 
@@ -184,6 +186,8 @@ test.describe('a still frame', () => {
         await measure('max-width:100%', 0.5), await measure('width:100%', 0.55),
         await measure('max-width:100%', 1), await measure('width:80%;max-width:100%', 1),
         await measure('width:100%', 1, true),
+        await measure('width:100%;box-sizing:border-box;padding:8px;border:2px solid', 1, true),
+        await measure('max-width:100%;max-height:160px', 0.5),
       ];
     });
     expect(sizes).toEqual([
@@ -192,6 +196,8 @@ test.describe('a still frame', () => {
       [[320, 180, 320, 180], [480, 270, 480, 270]],
       [[256, 144, 256, 144], [384, 216, 384, 216]],
       [[320, 180, 320, 180], [480, 270, 480, 270]],
+      [[316, 185, 300, 169], [476, 275, 460, 259]],
+      [[284, 160, 142, 80], [284, 160, 142, 80]],
     ]);
   });
 
@@ -289,6 +295,26 @@ test.describe('a canvas out of view', () => {
 });
 
 test.describe('AtmosphereCanvas', () => {
+  test('stays idle when mounted disabled and honors the configured fade', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      let starts = 0;
+      const start = window.Atmosphere.prototype.start;
+      window.Atmosphere.prototype.start = function () { starts++; start.call(this); };
+      window.renderSky('a', { enabled: false, fadeMs: 70 });
+      const frame = () => new Promise(requestAnimationFrame);
+      while (!document.querySelector('#a canvas')) await frame();
+      await frame();
+      await frame();
+      const off = starts;
+      const duration = getComputedStyle(document.querySelector('#a canvas')!).transitionDuration;
+      window.renderSky('a', { enabled: true, fadeMs: 70 });
+      while (!starts) await frame();
+      return { off, starts, duration };
+    });
+    expect(result).toEqual({ off: 0, starts: 1, duration: '0.07s' });
+  });
+
   const cases: [string, AtmosphereCanvasProps, AtmosphereCanvasProps][] = [
     ['tone', { time: 14, weather: 'fair' }, { tone: { exposure: 1.5 } }],
     ['polarizer', { time: 14, weather: 'clear', camera: { yaw: 0, pitch: 0.7 } }, { polarizer: { strength: 1 } }],
@@ -421,19 +447,10 @@ test.describe('settling', () => {
     const result = await page.evaluate(async () => {
       const canvas = document.querySelector('canvas')!;
       const gl = canvas.getContext('webgl')!;
-      // SwiftShader links synchronously. Emulate the completion flag for
-      // this failure-path test so it still exercises the renderer's poll.
-      const parallel = gl.getExtension('KHR_parallel_shader_compile');
-      const completion = 0x91B1;
-      if (!parallel) {
-        const extension = gl.getExtension.bind(gl);
-        gl.getExtension = ((name: string) => name === 'KHR_parallel_shader_compile'
-          ? { COMPLETION_STATUS_KHR: completion } : extension(name)) as typeof gl.getExtension;
-      }
+      window.enableLinkPolling(gl);
       const get = gl.getProgramParameter.bind(gl);
       let links = 0;
       gl.getProgramParameter = (program, name) => {
-        if (!parallel && name === completion) return true;
         if (name === gl.LINK_STATUS && ++links === 1) return false;
         return get(program, name);
       };
@@ -530,13 +547,7 @@ test.describe('scene preparation', () => {
     const result = await page.evaluate(async () => {
       const c = document.querySelector('canvas')!;
       const gl = c.getContext('webgl')!;
-      // Exercise the poll with real shader programs on synchronous SwiftShader too.
-      if (!gl.getExtension('KHR_parallel_shader_compile')) {
-        const ext = gl.getExtension.bind(gl), param = gl.getProgramParameter.bind(gl);
-        gl.getExtension = ((name: string) => name === 'KHR_parallel_shader_compile'
-          ? { COMPLETION_STATUS_KHR: 0x91B1 } : ext(name)) as typeof gl.getExtension;
-        gl.getProgramParameter = (program, name) => name === 0x91B1 || param(program, name);
-      }
+      window.enableLinkPolling(gl);
       const link = gl.linkProgram.bind(gl), draw = gl.drawArrays.bind(gl);
       let links = 0, draws = 0, cancel: AbortController | undefined;
       gl.linkProgram = p => { link(p); links++; cancel?.abort(); };
@@ -663,6 +674,35 @@ test.describe('WebGL recovery', () => {
     });
     test.skip(result === null, 'WEBGL_lose_context unavailable');
     expect(result).toEqual({ before: true, during: false, after: true, settled: true, reports: [true, true] });
+  });
+
+  test('draws a resized cached frame while the new ground is still linking', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const c = document.querySelector('canvas')!;
+      const gl = c.getContext('webgl')!;
+      window.enableLinkPolling(gl);
+      const r = new window.AtmosphereRenderer(c, { skyCache: { motion: false, frames: 4 } });
+      try {
+        if (!r.skyCache) return null;
+        r.resize(160, 90);
+        const conditions = { time: 14, weather: { clouds: { cumulus: 0.4 } } };
+        const s = window.resolveConditions(conditions);
+        r.prepare(s);
+        while (!r.isSettled(s)) await new Promise(requestAnimationFrame);
+        for (let i = 0; i < 50; i++) r.render(i * 0.016, s, undefined, 41.7 + i * 0.0002, 7.3 + i * 0.0002);
+        const cached = r.takeSkyCacheStats()?.reason;
+        const sea = window.resolveConditions({ ...conditions, ground: 'sea' });
+        r.prepare(sea);
+        r.resize(320, 180);
+        r.render(0.8, sea, undefined, 41.71, 7.31);
+        const pixel = new Uint8Array(4);
+        gl.readPixels(160, 120, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        return { cached, visible: pixel[2] > 0, error: gl.getError() };
+      } finally { r.dispose({ loseContext: true }); }
+    });
+    test.skip(result === null, 'Half-float textures unavailable');
+    expect(result).toEqual({ cached: 'ok', visible: true, error: 0 });
   });
 
   test('keeps the sky cache available after looking straight down', async ({ page }) => {

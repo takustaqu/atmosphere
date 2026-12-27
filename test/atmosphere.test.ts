@@ -516,3 +516,34 @@ it('reserves cloud sizes using the two rounding steps of a draw, without resizin
   expect(renderer.setCloudTargetCache).toHaveBeenCalledWith(0, undefined);
   sky.dispose();
 });
+
+it('accepts immutable initialization options when changing the spare budget', () => {
+  const options = Object.freeze({ autoStart: false, cloudTargetCacheBytes: 1234 });
+  const sky = new Atmosphere(sized(640, 360), options);
+  const renderer = made.at(-1)!;
+  const onChange = vi.fn();
+  sky.setCloudTargetCache(0, onChange);
+  expect(renderer.setCloudTargetCache).toHaveBeenCalledWith(0, onChange);
+  expect(options.cloudTargetCacheBytes).toBe(1234);
+  sky.dispose();
+});
+
+it('can recover adaptive resolution after both axes round on a thin canvas', () => {
+  vi.useFakeTimers();
+  try {
+    const { sky, renderer, canvas } = mount({ adaptiveResolution: { budget: 10 } }, sized(176, 25));
+    let ms = 80;
+    renderer.takeGpuTimes = () => Array.from({ length: 16 }, () => ({ ms, pixels: canvas.width * canvas.height }));
+    sky.jump();
+    expect([canvas.width, canvas.height]).toEqual([88, 13]);
+    ms = 1;
+    for (let i = 0; i < 16; i++) {
+      vi.advanceTimersByTime(10000);
+      sky.jump();
+    }
+    expect([canvas.width, canvas.height]).toEqual([176, 25]);
+    sky.dispose();
+  } finally {
+    vi.useRealTimers();
+  }
+});

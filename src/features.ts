@@ -348,18 +348,21 @@ function viewRays(s: AtmosphereState, camera: Camera, aspect: number): Vec3[] {
   return rays;
 }
 
-const angle = (a: Vec3, b: Vec3) => Math.acos(Math.min(Math.max(a[0] * b[0] + a[1] * b[1] + a[2] * b[2], -1), 1));
+// acos decreases monotonically. Compare dots across the entire grid
+// and convert only the winning one to radians.
+const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const angle = (cosine: number) => Math.acos(Math.min(Math.max(cosine, -1), 1));
 
 /** the most any cell of a grid of rays spans, corner to corner: a ray between grid points lies within that of one */
 function cellSpan(r: Vec3[]): number {
-  let cell = 0;
+  let farthest = 1;
   for (let j = 0; j < NY; j++) {
     for (let i = 0; i < NX; i++) {
       const k = j * (NX + 1) + i;
-      cell = Math.max(cell, angle(r[k], r[k + NX + 2]), angle(r[k + 1], r[k + NX + 1]));
+      farthest = Math.min(farthest, dot(r[k], r[k + NX + 2]), dot(r[k + 1], r[k + NX + 1]));
     }
   }
-  return cell;
+  return angle(farthest);
 }
 
 /** {@link cellSpan} of a view's own grid, kept with it */
@@ -380,9 +383,9 @@ function leastAngle(rays: Vec3[], to: Vec3, q: number): number {
   };
   const b = squash(to);
   const r = rays.map(squash);
-  let least = Infinity;
-  for (const v of r) least = Math.min(least, angle(v, b));
-  return least - cellSpan(r);
+  let nearest = -1;
+  for (const v of r) nearest = Math.max(nearest, dot(v, b));
+  return angle(nearest) - cellSpan(r);
 }
 
 /**

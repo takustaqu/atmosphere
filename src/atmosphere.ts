@@ -190,7 +190,16 @@ function contentSize(canvas: HTMLCanvasElement): [number, number] {
   const px = (s: string) => parseFloat(s) || 0;
   const x = css ? px(css.paddingLeft) + px(css.paddingRight) : 0;
   const y = css ? px(css.paddingTop) + px(css.paddingBottom) : 0;
-  return [Math.max(0, Math.round(canvas.clientWidth - x)), Math.max(0, Math.round(canvas.clientHeight - y))];
+  // clientWidth has already rounded the padding. Prefer the used CSS size
+  // to avoid rounding a fractional inset twice on an intrinsic canvas.
+  const border = css?.boxSizing === 'border-box';
+  const w = css?.width?.endsWith('px') && canvas.clientWidth
+    ? px(css.width) - (border ? x + px(css.borderLeftWidth) + px(css.borderRightWidth) : 0)
+    : canvas.clientWidth - x;
+  const h = css?.height?.endsWith('px') && canvas.clientHeight
+    ? px(css.height) - (border ? y + px(css.borderTopWidth) + px(css.borderBottomWidth) : 0)
+    : canvas.clientHeight - y;
+  return [Math.max(0, Math.round(w)), Math.max(0, Math.round(h))];
 }
 
 export class Atmosphere {
@@ -225,6 +234,8 @@ export class Atmosphere {
   private readonly fallbackSize: [number, number];
   private displaySize: [number, number];
   private lastProbe = -Infinity;
+  private lastProbeAttempt = -Infinity;
+  private paddedRatio = '';
   // whether onSettled last said settled, and who is waiting for it to
   private settledSaid = false;
   private settledWaiters: ((settled: boolean) => void)[] = [];
@@ -239,7 +250,10 @@ export class Atmosphere {
     if (available) this.redrawStill();
     this.opts.onReady?.(available);
     if (available) this.checkSettled();
-    else this.unsettle();
+    else {
+      this.stopLoop();
+      this.unsettle();
+    }
   };
   // and a still frame drawn while the variant it needed was still linking went
   // without that variant's feature
@@ -533,7 +547,7 @@ export class Atmosphere {
     const m = this.probe(performance.now(), { ...this.probeOptions, ...options });
     if (!m) return null;
     this.measured = m;
-    this.lastProbe = performance.now();
+    this.lastProbeAttempt = this.lastProbe = performance.now();
     const light = this.light;
     this.opts.onLight?.(light);
     return light;
@@ -564,16 +578,21 @@ export class Atmosphere {
     // with the loop stopped by reduced motion, a transition would never be
     // drawn — apply the new target to the still frame directly
     if (this.wantRunning && !this.raf && this.reducedMotion) {
-      this.animator.jump(this.target);
-      this.draw(performance.now());
-    }
+      this.drawCut();
+    } else this.checkSettled();
   }
 
   /** apply instantly, with no transition (for initial display, or a scene cut) */
   jump(c: Conditions = {}): void {
     this.applyConditions(c);
-    this.animator.jump(this.target);
     this.wantStill = true;
+    this.drawCut();
+  }
+
+  private drawCut(): void {
+    this.animator.jump(this.target);
+    // A cut, even a small one, has no following frames to refresh old clouds.
+    if (this.renderer.skyCache) this.renderer.resetSkyCache();
     this.draw(performance.now());
   }
 
@@ -645,14 +664,14 @@ export class Atmosphere {
     // a feature the new target brings in gets its variant compiling now,
     // ahead of the transition that will cross its threshold
     this.renderer.prepare(this.target, this.cam);
-    // (and the sky is unsettled from now until it links)
-    this.checkSettled();
+    // The caller checks settlement after applying any immediate frame.
   }
 
   /** recompute internal resolution from the canvas's displayed size */
   resize(): void {
     const { width, height } = this.canvas;
     this.displaySize = contentSize(this.canvas);
+    if (this.paddedRatio) this.fitPaddedBox();
     this.applySize();
     // a new size has cleared the canvas, and a still frame has no next tick
     if (this.canvas.width !== width || this.canvas.height !== height) this.redrawStill();
@@ -661,8 +680,9 @@ export class Atmosphere {
   /** Set the byte budget for one idle cloud target and replace the diagnostic callback. */
   setCloudTargetCache(bytes: number, onChange?: RendererOptions['onCloudTarget']): void {
     // Callers pooling a canvas also keep its mutable options for the next use.
-    this.opts.cloudTargetCacheBytes = bytes;
-    this.opts.onCloudTarget = onChange;
+    // Preserve that convention when writable, without requiring mutable options.
+    Reflect.set(this.opts, 'cloudTargetCacheBytes', bytes);
+    Reflect.set(this.opts, 'onCloudTarget', onChange);
     this.renderer.setCloudTargetCache(bytes, onChange);
   }
 
@@ -678,6 +698,22 @@ export class Atmosphere {
     this.renderer.prepareCloudTargets(resolutionScales.filter(s => Number.isFinite(s) && s > 0).map(s => [
       size(w || this.fallbackSize[0], s), size(h || this.fallbackSize[1], s),
     ]));
+  }
+
+  // aspect-ratio applies to the outer border box. Recompute its ratio
+  // from the original content ratio whenever the independent side changes.
+  private fitPaddedBox(): void {
+    const c = this.canvas;
+    if (c.style.aspectRatio !== this.paddedRatio) { this.paddedRatio = ''; return; }
+    const [w, h] = this.displaySize;
+    if (!w || !h) return;
+    const aspect = this.fallbackSize[0] / this.fallbackSize[1];
+    const autoHeight = String(c.computedStyleMap?.().get('height')) === 'auto';
+    const outerW = c.offsetWidth - w + (autoHeight ? w : h * aspect);
+    const outerH = c.offsetHeight - h + (autoHeight ? w / aspect : h);
+    c.style.aspectRatio = outerW + ' / ' + outerH;
+    this.paddedRatio = c.style.aspectRatio;
+    this.displaySize = contentSize(c);
   }
 
   private applySize(): void {
@@ -716,14 +752,23 @@ export class Atmosphere {
     // sets one dimension, e.g. width:100% with height:auto.
     // A padded border box has a different ratio at each constrained size.
     const padded = naturalW !== this.fallbackSize[0] || naturalH !== this.fallbackSize[1];
-    if ((!padded || (!capped && followsWidth && followsHeight))
-      && css.aspectRatio?.startsWith('auto') && naturalW && naturalH) {
-      canvas.style.aspectRatio = naturalW + ' / ' + naturalH;
+    if (css.aspectRatio?.startsWith('auto') && naturalW && naturalH) {
+      if (padded && (autoH !== autoW)) {
+        this.paddedRatio = canvas.style.aspectRatio;
+        this.fitPaddedBox();
+      } else if (!padded || (!capped && followsWidth && followsHeight)) {
+        canvas.style.aspectRatio = naturalW + ' / ' + naturalH;
+      }
     }
     if (followsWidth && followsHeight) {
       // Leave one axis automatic so CSS constraints can still scale both.
       if (css.maxHeight !== 'none' && css.maxWidth === 'none') canvas.style.height = naturalH + 'px';
-      else canvas.style.width = naturalW + 'px';
+      else {
+        // An explicit width would otherwise defeat a simultaneous height cap.
+        const cap = css.maxHeight.endsWith('px') && naturalH
+          ? parseFloat(css.maxHeight) * naturalW / naturalH : naturalW;
+        canvas.style.width = Math.min(naturalW, cap) + 'px';
+      }
     } else if (followsWidth) canvas.style.width = naturalW + 'px';
     else if (followsHeight) canvas.style.height = naturalH + 'px';
   }
@@ -810,7 +855,7 @@ export class Atmosphere {
       if (times.length) {
         const [w, h] = this.fullSize();
         const before = this.governor.scale;
-        if (this.governor.update(times, w * h, t) !== before) this.applySize();
+        if (this.governor.update(times, w * h, t, this.canvas.width * this.canvas.height) !== before) this.applySize();
       }
     }
     this.renderer.render(
@@ -836,7 +881,8 @@ export class Atmosphere {
     const o = this.probeOptions;
     const still = !this.raf;
     const interval = 1000 / Math.max(0.1, o.rate ?? 10);
-    if (!still && t - this.lastProbe < interval) return;
+    if (!still && t - this.lastProbeAttempt < interval) return;
+    this.lastProbeAttempt = t;
     const m = this.probe(t, o);
     if (!m) return;
     const tau = Math.max(0, o.smoothing ?? 0.3);

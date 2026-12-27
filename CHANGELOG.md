@@ -2,6 +2,11 @@
 
 ## 0.15.2 — Unreleased
 
+- Protected programs in use during tower crossfades and kept a direct draw available when resizing a cached sky. Immediate cuts invalidate old cloud maps.
+- Fixed fractional padding and constrained canvas sizing, and let small adaptive buffers recover after rounding both axes.
+- Delayed still-frame settlement until the requested frame is drawn and waited for failed variants' fallback programs. Cloud target notifications can safely change the budget or dispose the renderer.
+- Reused identical tower shaders, prioritized the current view over background work and reduced visibility-test trigonometry for moving cameras.
+- Synchronized snow in light measurements, released partial probe allocations and fixed the React sample's initial disabled state, camera resets and fade timing.
 - Added abortable shader prefetching for independent sequences of conditions. `maxVariants` can raise the default limit of 8 to 24 for repeated scenes.
 - Added an opt-in budget for one idle cloud target, advance reservations and allocation events. The default budget is zero.
 - Prevented a sky cache lockup after zooming with the clouds paused. Looking straight down now skips the cache until the sky comes back into view.
