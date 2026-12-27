@@ -37,8 +37,8 @@ jobs:
       # never publish something that does not compile or pass its tests
       - run: pnpm typecheck
       - run: pnpm vitest run
-      - name: Check canvas sizing, shader readiness and WebGL recovery in Chrome
-        run: pnpm test:e2e --grep 'a still frame|settling|WebGL recovery'
+      - name: Check canvas sizing, shader readiness, scene preparation and WebGL recovery in Chrome
+        run: pnpm test:e2e --grep 'a still frame|settling|scene preparation|WebGL recovery'
 
       - run: pnpm build:site
 

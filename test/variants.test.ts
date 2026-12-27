@@ -1,10 +1,59 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ALL_FEATURES, CACHE_BUILD, CB_AUTO_BAND, CLOUD_FEATURES, FEATURE, SPLIT_KEY, backlitInView, cbVolumetricShare, featureKey, featureKeys, firstPaintKey, iridescenceInView } from '../src/features.js';
 import { parhelionAzimuth, parheliaAmounts, parheliaPlates, parheliaRects, parheliaShape } from '../src/parhelia.js';
 import { stackSignature } from '../src/skycache.js';
 import { resolveWeather } from '../src/weather.js';
 import { resolveConditions } from '../src/state.js';
 import { StateAnimator } from '../src/animator.js';
+import { AtmosphereRenderer } from '../src/renderer.js';
+import { surface } from './renderer-surface.js';
+
+describe('predicted variants', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  function mounted() {
+    const driver = surface(), renderer = new AtmosphereRenderer(driver.canvas);
+    renderer.prepare(resolveConditions({ time: 12, weather: 'clear' }));
+    vi.advanceTimersByTime(16);
+    return { renderer, driver, signal: new AbortController().signal };
+  }
+
+  it('prepares the predicted camera first, then the whole sky for a turn toward the light', async () => {
+    const { renderer, driver, signal } = mounted();
+    const state = resolveConditions({ time: 12, weather: 'fair' });
+    const away = { yaw: state.sunAzimuth + Math.PI, pitch: 0.1, fov: 0.4 };
+    const toward = { yaw: state.sunAzimuth, pitch: state.sunElevation, fov: 0.4 };
+    const done = renderer.prefetchStates([{ state, camera: away, evolution: 0, seconds: 1 }], signal);
+    await vi.advanceTimersByTimeAsync(32);
+    await done;
+    renderer.render(1, state, away);
+    renderer.render(2, state, toward);
+    expect(driver.programs).toBe(3);
+    expect(driver.draws).toEqual([2, 3]);
+    renderer.dispose();
+  });
+
+  it('selects the parhelia pass by predicted evolution independently of frame time', async () => {
+    const { renderer, driver, signal } = mounted();
+    const state = resolveConditions({ time: 16.5, weather: { clouds: { cirrus: 0.3 } } });
+    const camera = { yaw: state.sunAzimuth, pitch: state.sunElevation, fov: 1.05 };
+    const times = Array.from({ length: 4000 }, (_, i) => i);
+    const off = times.find(t => Math.max(...parheliaPlates(state, t)) === 0)!;
+    const on = times.find(t => Math.min(...parheliaPlates(state, t)) > 0.5)!;
+    for (const evolution of [off, on]) {
+      const done = renderer.prefetchStates([{ state, camera, evolution, seconds: 1 }], signal);
+      await vi.advanceTimersByTimeAsync(32);
+      await done;
+      const expected = evolution === off ? 2 : 3;
+      expect(driver.programs).toBe(expected);
+      renderer.render(1, state, camera, 0, evolution);
+      expect(driver.draws.at(-1)).toBe(expected);
+      expect(driver.programs).toBe(expected);
+    }
+    renderer.dispose();
+  });
+});
 
 describe('firstPaintKey', () => {
   it('takes the tower and its dressing out of a towering sky', () => {

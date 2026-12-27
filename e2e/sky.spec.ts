@@ -524,6 +524,114 @@ test.describe('settling', () => {
   });
 });
 
+test.describe('scene preparation', () => {
+  test('aborts submissions, fills only idle slots and reuses the predicted view without drawing', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const c = document.querySelector('canvas')!;
+      const gl = c.getContext('webgl')!;
+      // Exercise the poll with real shader programs on synchronous SwiftShader too.
+      if (!gl.getExtension('KHR_parallel_shader_compile')) {
+        const ext = gl.getExtension.bind(gl), param = gl.getProgramParameter.bind(gl);
+        gl.getExtension = ((name: string) => name === 'KHR_parallel_shader_compile'
+          ? { COMPLETION_STATUS_KHR: 0x91B1 } : ext(name)) as typeof gl.getExtension;
+        gl.getProgramParameter = (program, name) => name === 0x91B1 || param(program, name);
+      }
+      const link = gl.linkProgram.bind(gl), draw = gl.drawArrays.bind(gl);
+      let links = 0, draws = 0, cancel: AbortController | undefined;
+      gl.linkProgram = p => { link(p); links++; cancel?.abort(); };
+      gl.drawArrays = (...args) => { draws++; draw(...args); };
+      const sky = new window.Atmosphere(c, { autoStart: false, weather: 'clear', time: 14 });
+      sky.jump();
+      await sky.whenSettled();
+      const head = { links, draws, state: JSON.stringify(sky.state), camera: sky.camera };
+      const bound = gl.getParameter(gl.CURRENT_PROGRAM);
+      const alternatives = Array.from({ length: 12 }, (_, i) => {
+        const bits = i + 1;
+        const conditions: Conditions = {
+          ground: bits & 1 ? 'sea' : undefined, polarizer: bits & 2 ? 'strong' : undefined,
+          celestial: { aurora: bits & 4 ? 0.5 : 0, milkyWay: bits & 8 ? 1 : 0 },
+          camera: { yaw: i / 10 },
+        };
+        return [{ conditions, seconds: i }];
+      });
+      cancel = new AbortController();
+      await sky.prefetchFrames([], cancel.signal, alternatives);
+      const abortedLinks = links - head.links;
+      cancel = undefined;
+      await sky.prefetchFrames([], new AbortController().signal, alternatives);
+      const warm = links;
+      const untouched = draws === head.draws && JSON.stringify(sky.state) === head.state && sky.camera === head.camera
+        && sky.settled && bound === gl.getParameter(gl.CURRENT_PROGRAM);
+      sky.jump(alternatives[0][0].conditions);
+      await sky.whenSettled();
+      const error = gl.getError();
+      sky.dispose({ loseContext: true });
+      return { abortedLinks, warm, untouched, links, error };
+    });
+    expect(result).toEqual({ abortedLinks: 1, warm: 8, untouched: true, links: 8, error: 0 });
+  });
+
+  test('reserves and reuses a cloud target without disturbing the active frame, then clears it on loss', async ({ page }) => {
+    await open(page, 'no-preference');
+    const result = await page.evaluate(async () => {
+      const c = document.querySelector('canvas')!;
+      c.style.padding = '8px';
+      const gl = c.getContext('webgl')!;
+      const ext = gl.getExtension('WEBGL_lose_context');
+      if (!ext || !gl.getExtension('OES_texture_half_float') || !gl.getExtension('OES_texture_half_float_linear')) return null;
+      const events: string[] = [];
+      const options = {
+        autoStart: false, time: 14, weather: 'fair' as const, resolutionScale: 1, cloudScale: 0.5,
+        cloudTargetCacheBytes: 160 * 100 * 8,
+        onCloudTarget: (e: { action: string; width: number }) => events.push(e.action + ' ' + e.width),
+      };
+      const sky = new window.Atmosphere(c, options);
+      sky.jump();
+      await sky.whenSettled();
+      const fbo = gl.createFramebuffer(), tex = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      sky.prepareCloudTargets([0.8]);
+      sky.prepareCloudTargets([0.8]);
+      const preserved = gl.getParameter(gl.ACTIVE_TEXTURE) === gl.TEXTURE1
+        && gl.getParameter(gl.FRAMEBUFFER_BINDING) === fbo && gl.getParameter(gl.TEXTURE_BINDING_2D) === tex
+        && c.width === 320 && c.height === 200;
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      gl.activeTexture(gl.TEXTURE0);
+      options.resolutionScale = 0.8;
+      sky.resize();
+      options.resolutionScale = 1;
+      sky.resize();
+      const before = events.splice(0);
+      const event = (name: string) => new Promise<void>(done => c.addEventListener(name, () => done(), { once: true }));
+      const lost = event('webglcontextlost');
+      ext.loseContext();
+      await lost;
+      sky.prepareCloudTargets([0.8]);
+      const during = events.splice(0);
+      await new Promise(done => setTimeout(done, 0));
+      const restored = event('webglcontextrestored');
+      ext.restoreContext();
+      await restored;
+      sky.jump();
+      await sky.whenSettled();
+      sky.prepareCloudTargets([0.8]);
+      const error = gl.getError();
+      sky.dispose({ loseContext: true });
+      return { before, during, after: events, preserved, error };
+    });
+    test.skip(result === null, 'Cloud targets or WEBGL_lose_context unavailable');
+    expect(result).toEqual({
+      before: ['allocate 160', 'use 160', 'allocate 128', 'reuse 128', 'use 128', 'reuse 160'],
+      during: ['clear 0'], after: ['allocate 160', 'use 160', 'allocate 128', 'clear 0'],
+      preserved: true, error: 0,
+    });
+  });
+});
+
 test.describe('WebGL recovery', () => {
   test('resolves waiters registered while a stopped canvas has lost its context', async ({ page }) => {
     await open(page, 'no-preference');

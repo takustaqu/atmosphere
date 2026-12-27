@@ -15,7 +15,7 @@ import {
 } from './light.js';
 import { ResolutionGovernor } from './governor.js';
 import { type CumulonimbusMode } from './features.js';
-import { AtmosphereRenderer, type ProbeOptions } from './renderer.js';
+import { AtmosphereRenderer, type ProbeOptions, type RendererOptions } from './renderer.js';
 import { type SkyCacheOptions } from './skycache.js';
 import { qualityOf, resolveQuality, QUALITY_PRESETS, type QualityPreset } from './quality.js';
 import {
@@ -36,7 +36,11 @@ export interface LightProbeOptions extends ProbeOptions {
   smoothing?: number;
 }
 
-export interface AtmosphereOptions extends Conditions {
+/** A partial update at a position in a sequence, in seconds. */
+export type PrefetchFrame = { conditions: Conditions; seconds: number };
+
+export interface AtmosphereOptions extends Conditions,
+  Pick<RendererOptions, 'maxVariants' | 'cloudTargetCacheBytes' | 'onCloudTarget'> {
   /** frame rate cap. Defaults to 30fps (battery-friendly) since this is meant for backgrounds */
   fps?: number;
   /**
@@ -291,6 +295,9 @@ export class Atmosphere {
       onLinked: this.onVariantLinked,
       isAnimating: () => !!this.raf,
       cloudScale: q.cloudScale,
+      cloudTargetCacheBytes: options.cloudTargetCacheBytes,
+      onCloudTarget: options.onCloudTarget,
+      maxVariants: options.maxVariants,
       rays: options.rays === true ? 1 : options.rays === false ? 0 : options.rays,
       variants: options.variants,
       cumulonimbus: q.cumulonimbus,
@@ -579,6 +586,58 @@ export class Atmosphere {
     this.draw(this.startedAt ? this.last : performance.now());
   }
 
+  /**
+   * Warm shader variants for future updates without changing the live sky.
+   * Each sequence starts at its first timestamp, from the same current sky.
+   * Supply frames in ascending order. Aborting stops further submissions.
+   * Resolves without doing work when parallel compilation is unavailable.
+   */
+  prefetchFrames(
+    frames: readonly PrefetchFrame[], signal: AbortSignal,
+    alternatives: readonly (readonly PrefetchFrame[])[] = [],
+  ): Promise<void> {
+    return this.renderer.prefetchStates(this.predictFrames([frames, ...alternatives], signal), signal);
+  }
+
+  private *predictFrames(series: readonly (readonly PrefetchFrame[])[], signal: AbortSignal) {
+    // Linking yields to the live loop. Snapshot once, before predicting any
+    // branch, so a later branch cannot inherit a tick or a set() in between.
+    const initial = this.state, base = this.conditions, view = this.cam;
+    const evolution = this.animator.evolution, options = { ...this.opts.animator };
+    for (const frames of series) {
+      if (signal.aborted) return;
+      const animator = new StateAnimator(initial, options);
+      const phase = evolution - animator.evolution;
+      let camera = view, conditions = base;
+      let target: AtmosphereState | undefined;
+      let time = -Infinity;
+      for (const { seconds, conditions: update } of frames) {
+        if (signal.aborted) return;
+        if (!Number.isFinite(seconds) || seconds < time) continue;
+        if (target && seconds > time) {
+          // Sample the transition as well as its endpoints. A bounded step
+          // count also handles timestamps too large to add 1/15 s to.
+          const delta = seconds - time;
+          const steps = Math.min(1024, Math.ceil(delta * 15));
+          if (!Number.isFinite(delta)) continue;
+          const dt = delta / steps;
+          for (let i = 1; i <= steps; i++) {
+            if (signal.aborted) return;
+            animator.step(target, dt);
+            yield { state: animator.current, camera, evolution: phase + animator.evolution, seconds: time + i * dt };
+          }
+        }
+        time = seconds;
+        conditions = { ...conditions, ...update };
+        if (update.camera) camera = mergeCamera(camera, update.camera);
+        target = resolveConditions(conditions);
+        const at = phase + animator.evolution;
+        yield { state: target, camera, evolution: at, seconds };
+        yield { state: animator.current, camera, evolution: at, seconds };
+      }
+    }
+  }
+
   private applyConditions(c: Conditions): void {
     this.conditions = { ...this.conditions, ...c };
     this.target = resolveConditions(this.conditions);
@@ -597,6 +656,28 @@ export class Atmosphere {
     this.applySize();
     // a new size has cleared the canvas, and a still frame has no next tick
     if (this.canvas.width !== width || this.canvas.height !== height) this.redrawStill();
+  }
+
+  /** Set the byte budget for one idle cloud target and replace the diagnostic callback. */
+  setCloudTargetCache(bytes: number, onChange?: RendererOptions['onCloudTarget']): void {
+    // Callers pooling a canvas also keep its mutable options for the next use.
+    this.opts.cloudTargetCacheBytes = bytes;
+    this.opts.onCloudTarget = onChange;
+    this.renderer.setCloudTargetCache(bytes, onChange);
+  }
+
+  /**
+   * Reserve a cloud target for an upcoming resolution scale without resizing
+   * or drawing. Scales are relative to the canvas's CSS content box.
+   */
+  prepareCloudTargets(resolutionScales: readonly number[]): void {
+    const [w, h] = contentSize(this.canvas);
+    const cloud = this.renderer.cloudScale;
+    // Round the buffer and then the cloud pass, in the same order as a draw.
+    const size = (n: number, scale: number) => Math.max(1, Math.round(Math.round(n * scale) * cloud));
+    this.renderer.prepareCloudTargets(resolutionScales.filter(s => Number.isFinite(s) && s > 0).map(s => [
+      size(w || this.fallbackSize[0], s), size(h || this.fallbackSize[1], s),
+    ]));
   }
 
   private applySize(): void {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Atmosphere } from '../src/atmosphere.js';
+import type { AtmosphereRenderer, RendererOptions } from '../src/renderer.js';
 
 // The Atmosphere's bookkeeping round a renderer that does nothing: what gets
 // drawn when there is no loop to draw it. A canvas here is only its numbers.
@@ -17,13 +18,16 @@ const { made, FakeRenderer, atStart } = vi.hoisted(() => {
     cumulonimbus = 'auto';
     render = vi.fn();
     prepare = vi.fn();
+    prefetchStates = vi.fn<AtmosphereRenderer['prefetchStates']>().mockResolvedValue(undefined);
+    prepareCloudTargets = vi.fn<AtmosphereRenderer['prepareCloudTargets']>();
+    setCloudTargetCache = vi.fn<AtmosphereRenderer['setCloudTargetCache']>();
     dispose = vi.fn();
     // what isSettled answers: flipped by the tests as variants start and land
     linked = atStart.linked;
     isSettled = vi.fn(() => this.available && this.linked);
     takeGpuTimes = (): { ms: number; pixels: number }[] => [];
     readonly canvas: HTMLCanvasElement;
-    readonly opts: { onReady?: (available: boolean) => void; onLinked?: () => void };
+    readonly opts: RendererOptions;
     constructor(canvas: HTMLCanvasElement, opts: FakeRenderer['opts']) {
       this.canvas = canvas;
       this.opts = opts;
@@ -424,4 +428,91 @@ it('keeps the current camera for undefined fields in a partial update', () => {
   expect(sky.camera).toEqual({ yaw: 1, pitch: 0, fov: 1.2 });
   sky.jump({ camera: { yaw: 0, pitch: undefined } });
   expect(sky.camera).toEqual({ yaw: 0, pitch: 0, fov: 1.2 });
+});
+
+describe('prefetching future frames', () => {
+  it('starts every branch with the same camera, weather and evolution without touching the live sky', async () => {
+    const { sky, renderer } = mount({
+      autoStart: false, time: 8, weather: 'clear', camera: { yaw: 1, pitch: 0.1 }, maxVariants: 24,
+    });
+    const before = sky.state, view = sky.camera;
+    const signal = new AbortController().signal;
+    const samples: number[][] = [];
+    renderer.prefetchStates.mockImplementation(async (states, passed) => {
+      expect(passed).toBe(signal);
+      for (const { seconds, state, camera, evolution } of states) {
+        samples.push([seconds, state.timeOfDay, state.rain, camera.yaw, camera.pitch, evolution]);
+      }
+    });
+    await sky.prefetchFrames([
+      { seconds: 10, conditions: { weather: 'rain', time: 16, camera: { yaw: 2 } } },
+      { seconds: 11, conditions: { camera: { yaw: undefined, pitch: 0.2 } } },
+    ], signal, [[{ seconds: 10, conditions: { camera: { pitch: 0 } } }]]);
+    const phase = samples[0][5];
+    expect(samples[0].slice(3)).toEqual([2, 0.1, phase]);
+    expect(samples.some(([t, hour, rain]) => t > 10 && t < 11 && hour > 8 && hour < 16 && rain > 0)).toBe(true);
+    expect(samples.at(-3)!.slice(3, 5)).toEqual([2, 0.2]);
+    expect(samples.at(-3)![5]).toBeGreaterThan(phase);
+    expect(samples.at(-2)).toEqual([10, 8, 0, 1, 0, phase]);
+    expect(samples.at(-1)).toEqual([10, 8, 0, 1, 0, phase]);
+    expect(renderer.opts.maxVariants).toBe(24);
+    expect(renderer.prepare).toHaveBeenCalledTimes(1);
+    expect(renderer.render).not.toHaveBeenCalled();
+    expect(sky.state).toEqual(before);
+    expect(sky.camera).toEqual(view);
+    sky.jump();
+    expect(sky.state.timeOfDay).toBe(8);
+    expect(sky.state.rain).toBe(0);
+    sky.dispose();
+  });
+
+  it('isolates the next branch from live changes during a yield and skips invalid timestamps', async () => {
+    const { sky, renderer } = mount({ autoStart: false, time: 8, weather: 'clear' });
+    const samples: number[] = [];
+    renderer.prefetchStates.mockImplementation(async states => {
+      for (const { state } of states) {
+        samples.push(state.timeOfDay);
+        if (samples.length === 1) sky.jump({ time: 19, weather: 'snow' });
+      }
+    });
+    await sky.prefetchFrames([
+      { seconds: NaN, conditions: { time: 12 } },
+      { seconds: 2, conditions: { time: 15 } },
+      { seconds: 1, conditions: { time: 13 } },
+    ], new AbortController().signal, [[{ seconds: 0, conditions: {} }]]);
+    expect(samples).toEqual([15, 8, 8, 8]);
+    expect(sky.state.timeOfDay).toBe(19);
+    sky.dispose();
+  });
+
+  it('can stop in a transition and makes progress even at very large timestamps', async () => {
+    const { sky, renderer } = mount({ autoStart: false });
+    const controller = new AbortController();
+    let count = 0;
+    renderer.prefetchStates.mockImplementation(async states => {
+      for (const { seconds } of states) {
+        expect(Number.isFinite(seconds)).toBe(true);
+        if (++count === 4) controller.abort();
+      }
+    });
+    await sky.prefetchFrames([
+      { seconds: 1e16, conditions: {} }, { seconds: 1e16 + 2, conditions: { time: 16 } },
+    ], controller.signal);
+    expect(count).toBe(4);
+    sky.dispose();
+  });
+});
+
+it('reserves cloud sizes using the two rounding steps of a draw, without resizing', () => {
+  const onCloudTarget = vi.fn();
+  const { sky, canvas, renderer } = mount({ autoStart: false, cloudTargetCacheBytes: 800000, onCloudTarget }, sized(641, 361));
+  renderer.cloudScale = 0.5;
+  expect(renderer.opts).toMatchObject({ cloudTargetCacheBytes: 800000, onCloudTarget });
+  sky.prepareCloudTargets([0, Infinity, NaN, -1, 0.8]);
+  expect(renderer.prepareCloudTargets).toHaveBeenCalledWith([[257, 145]]);
+  expect([canvas.width, canvas.height]).toEqual([641, 361]);
+  expect(renderer.render).not.toHaveBeenCalled();
+  sky.setCloudTargetCache(0);
+  expect(renderer.setCloudTargetCache).toHaveBeenCalledWith(0, undefined);
+  sky.dispose();
 });

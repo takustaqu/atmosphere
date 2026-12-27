@@ -1,39 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Atmosphere } from '../src/atmosphere.js';
 import { AtmosphereRenderer } from '../src/renderer.js';
-import { resolveConditions } from '../src/state.js';
-
-// Keep the real poll, program selection and redraw callbacks. Only the driver
-// is simulated: a slow storm links just after its temporary first paint.
-function surface({ parallel = true, slowStorm = false } = {}) {
-  const started = performance.now(), completion = 0x91b1;
-  const draws: number[] = [], shares: number[] = [];
-  let programs = 0, bound = 0;
-  const gl = new Proxy<Record<string, unknown>>({
-    getExtension: (name: string) => parallel && name === 'KHR_parallel_shader_compile'
-      ? { COMPLETION_STATUS_KHR: completion } : null,
-    createProgram: () => ++programs,
-    getShaderParameter: () => true,
-    getProgramParameter: (program: number, key: number) =>
-      key !== completion || !slowStorm || performance.now() - started >= (program === 1 ? 560 : 448),
-    useProgram: (program: number) => { bound = program; },
-    getUniformLocation: (_: number, name: string) => name === 'u_xfade' ? {} : null,
-    uniform1f: (_: unknown, share: number) => shares.push(share),
-    checkFramebufferStatus: () => 1,
-    drawArrays: () => draws.push(bound),
-  }, {
-    get(target, key: string) {
-      if (key in target) return target[key];
-      if (key.startsWith('create')) return () => ({});
-      if (/^[A-Z_0-9]+$/.test(key)) return 1;
-      return () => {};
-    },
-  });
-  const canvas = Object.assign(new EventTarget(), {
-    width: 320, height: 200, clientWidth: 320, clientHeight: 200, getContext: () => gl,
-  }) as unknown as HTMLCanvasElement;
-  return { canvas, draws, shares };
-}
+import { DEFAULT_CAMERA, resolveConditions } from '../src/state.js';
+import { surface } from './renderer-surface.js';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -157,5 +126,205 @@ describe('WebGL context restoration with no render loop', () => {
     expect(resolved).toHaveBeenCalledExactlyOnceWith(true);
     expect(onSettled.mock.calls).toEqual([[true], [true]]);
     sky.dispose();
+  });
+});
+
+describe('shader prefetch', () => {
+  // Five independent features give 32 distinct programs without any extra passes.
+  function forecast(bits: number) {
+    const state = resolveConditions({
+      time: 14, weather: 'clear', ground: bits & 1 ? 'sea' : undefined,
+      celestial: { aurora: bits & 2 ? 0.75 : 0, milkyWay: bits & 4 ? 1 : 0 },
+      particles: { contrails: bits & 8 ? 1 : 0 }, polarizer: bits & 16 ? 'strong' : undefined,
+    });
+    return { state, camera: DEFAULT_CAMERA, evolution: 0, seconds: bits };
+  }
+  // The visible frame omits backlighting. The whole-sky program follows it.
+  const fair = resolveConditions({ time: 12, weather: 'fair' });
+  const away = { yaw: fair.sunAzimuth + Math.PI, pitch: 0.1, fov: 0.4 };
+  const initial = forecast(0).state;
+  const sequence = Array.from({ length: 31 }, (_, i) => forecast(i + 1));
+  function mounted(maxVariants?: number, start = initial) {
+    const driver = surface(), onReady = vi.fn(), onLinked = vi.fn();
+    const renderer = new AtmosphereRenderer(driver.canvas, { maxVariants, onReady, onLinked });
+    renderer.prepare(start);
+    vi.advanceTimersByTime(16);
+    renderer.render(0, start);
+    return { renderer, driver, onReady, onLinked, controller: new AbortController() };
+  }
+
+  it('does no prediction work without parallel compilation or after abort', async () => {
+    const predict = vi.fn();
+    function* states() { predict(); yield forecast(1); }
+    for (const parallel of [false, true]) {
+      const driver = surface({ parallel }), controller = new AbortController();
+      const renderer = new AtmosphereRenderer(driver.canvas);
+      if (parallel) controller.abort();
+      await renderer.prefetchStates(states(), controller.signal);
+      expect(driver.programs).toBe(0);
+      renderer.dispose();
+    }
+    expect(predict).not.toHaveBeenCalled();
+  });
+
+  it('leaves the initial slot and ready notification to the renderer before its first frame', async () => {
+    const driver = surface(), onReady = vi.fn(), onLinked = vi.fn();
+    const renderer = new AtmosphereRenderer(driver.canvas, { onReady, onLinked });
+    const done = renderer.prefetchStates([forecast(1)], new AbortController().signal);
+    expect(driver.programs).toBe(0);
+    await vi.advanceTimersByTimeAsync(48);
+    await done;
+    expect(driver.programs).toBe(2);
+    expect(onReady).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onLinked).not.toHaveBeenCalled();
+    renderer.dispose();
+  });
+
+  it('orders views by time ahead of secondary passes and restores a shared canvas binding', async () => {
+    const { renderer, driver, controller, onReady, onLinked } = mounted();
+    driver.bound = 99; // another renderer took over after our last draw
+    const done = renderer.prefetchStates([
+      forecast(4), { state: fair, camera: away, seconds: 0, evolution: 0 }, forecast(1), forecast(4),
+    ], controller.signal);
+    expect(driver.programs).toBe(3);
+    expect(renderer.isSettled(initial)).toBe(true);
+    await vi.advanceTimersByTimeAsync(48);
+    await done;
+    expect(driver.programs).toBe(5);
+    expect(driver.bound).toBe(99);
+    expect(driver.draws).toEqual([1]);
+    expect(onReady).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onLinked).not.toHaveBeenCalled();
+    renderer.render(1, fair, away);
+    renderer.render(2, forecast(1).state);
+    renderer.render(3, forecast(4).state);
+    expect(driver.draws).toEqual([1, 2, 3, 4]);
+    expect(driver.programs).toBe(5);
+    renderer.dispose();
+  });
+
+  it('continues the foreground queue while two predictions are blocked and promotes a live request', async () => {
+    const { renderer, driver, controller, onLinked } = mounted();
+    driver.held.add(2).add(3);
+    const done = renderer.prefetchStates(sequence.slice(0, 3), controller.signal);
+    renderer.prepare(fair, away);
+    expect(driver.programs).toBe(4);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(driver.programs).toBe(5);
+    expect(renderer.isSettled(fair)).toBe(true);
+    const sea = forecast(1).state;
+    expect(renderer.isSettled(sea)).toBe(true);
+    renderer.prepare(sea);
+    expect(renderer.isSettled(sea)).toBe(false);
+    onLinked.mockClear();
+    driver.held.delete(2);
+    await vi.advanceTimersByTimeAsync(16);
+    expect(onLinked).toHaveBeenCalledTimes(1);
+    expect(renderer.isSettled(sea)).toBe(true);
+    expect(driver.programs).toBe(6);
+    driver.held.clear();
+    await vi.advanceTimersByTimeAsync(16);
+    await done;
+    expect(onLinked).toHaveBeenCalledTimes(1);
+    renderer.dispose();
+  });
+
+  it.each(['abort', 'dispose', 'restore'])('drops later submissions on %s', async action => {
+    const { renderer, driver, controller, onLinked } = mounted();
+    driver.held.add(2).add(3);
+    const done = renderer.prefetchStates(sequence, controller.signal);
+    expect(driver.programs).toBe(3);
+    if (action === 'dispose') renderer.dispose();
+    if (action === 'abort') controller.abort();
+    if (action === 'restore') {
+      driver.canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true }));
+      driver.canvas.dispatchEvent(new Event('webglcontextrestored'));
+      renderer.prepare(initial);
+    }
+    await vi.advanceTimersByTimeAsync(100);
+    await done;
+    expect(driver.programs).toBe(action === 'restore' ? 4 : 3);
+    expect(onLinked).not.toHaveBeenCalled();
+    if (action === 'restore') expect(driver.bound).toBe(4);
+    if (action !== 'dispose') renderer.dispose();
+  });
+
+  it('stops consuming a long prediction at the next yield after cancellation', async () => {
+    const { renderer, driver, controller } = mounted();
+    const next = vi.fn();
+    function* states() {
+      vi.advanceTimersByTime(5);
+      yield forecast(1);
+      next();
+      yield forecast(2);
+    }
+    const done = renderer.prefetchStates(states(), controller.signal);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(1);
+    await done;
+    expect(next).not.toHaveBeenCalled();
+    expect(driver.programs).toBe(1);
+    renderer.dispose();
+  });
+
+  it('lets a live frame retry even a failed prediction of the bare program', async () => {
+    const { renderer, driver, controller, onReady, onLinked } = mounted(8, forecast(1).state);
+    driver.failed.add(2);
+    const done = renderer.prefetchStates([forecast(0)], controller.signal);
+    await vi.advanceTimersByTimeAsync(16);
+    await done;
+    expect(renderer.ready).toBe(true);
+    expect(onReady).toHaveBeenCalledExactlyOnceWith(true);
+    expect(onLinked).not.toHaveBeenCalled();
+    renderer.prepare(initial);
+    await vi.advanceTimersByTimeAsync(16);
+    renderer.render(1, initial);
+    expect(driver.draws.at(-1)).toBe(3);
+    renderer.dispose();
+  });
+
+  it.each([[undefined, 8], [1, 8], [12, 12], [24, 24], [100, 24]])(
+    'fills only free slots with maxVariants %s and evicts an unused prediction first', async (limit, expected) => {
+      const { renderer, driver, controller } = mounted(limit);
+      const done = renderer.prefetchStates(sequence, controller.signal);
+      await vi.advanceTimersByTimeAsync(400);
+      await done;
+      expect(driver.programs).toBe(expected);
+      expect(driver.deleted).toEqual([]);
+      renderer.render(1, forecast(1).state);
+      renderer.render(2, initial);
+      await renderer.prefetchStates([forecast(31)], controller.signal);
+      expect(driver.programs).toBe(expected);
+      renderer.prepare(forecast(31).state);
+      expect(driver.deleted).toHaveLength(1);
+      expect(driver.deleted[0]).toBeGreaterThan(2);
+      renderer.dispose();
+    },
+  );
+
+  it('releases a pending prediction for a live link and stops waiting on the evicted program', async () => {
+    const { renderer, driver, controller } = mounted();
+    for (const { state } of sequence.slice(0, 6)) renderer.prepare(state);
+    vi.advanceTimersByTime(16);
+    driver.held.add(8).add(9);
+    const done = renderer.prefetchStates([forecast(7)], controller.signal);
+    renderer.prepare(forecast(8).state);
+    await done;
+    expect(driver.deleted).toEqual([8]);
+    expect(driver.programs).toBe(9);
+    expect(renderer.isSettled(forecast(8).state)).toBe(false);
+    renderer.dispose();
+  });
+
+  it('recovers the cap after a burst of live requests without deleting active links', () => {
+    const driver = surface(), renderer = new AtmosphereRenderer(driver.canvas);
+    for (const { state } of sequence.slice(0, 10)) renderer.prepare(state);
+    expect(driver.deleted).toEqual([]);
+    expect(driver.programs).toBe(10);
+    vi.advanceTimersByTime(16);
+    expect(driver.deleted).toHaveLength(2);
+    renderer.render(1, forecast(10).state);
+    expect(driver.draws.at(-1)).toBe(10);
+    renderer.dispose();
   });
 });

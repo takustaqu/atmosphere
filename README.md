@@ -997,6 +997,52 @@ after `renderer.prepare(state)`; under `compile: 'sync'` it is always true.
 Give `prepare` the camera as well (`renderer.prepare(state, camera)`) and it
 starts the program a frame of that view asks for ahead of the whole sky's.
 
+## Preparing a sequence
+
+After the first frame, `prefetchFrames` can warm shaders for upcoming conditions
+without drawing or advancing the live sky. Each alternative starts from the same
+snapshot. Give each sequence partial updates in ascending order, with `seconds`
+on your playback clock. The first timestamp anchors each sequence.
+
+```ts
+const sky = new Atmosphere(canvas, {
+  weather: 'fair', cloudScale: 0.5, maxVariants: 12,
+  cloudTargetCacheBytes: 8 * 1024 * 1024,
+  onCloudTarget: event => console.log(event.action, event.cachedBytes),
+});
+const controller = new AbortController();
+if (await sky.whenSettled()) {
+  sky.prepareCloudTargets([0.8]);
+  await sky.prefetchFrames([
+    { seconds: 0, conditions: { weather: 'fair' } },
+    { seconds: 10, conditions: { ground: 'sea' } },
+  ], controller.signal, [
+    [{ seconds: 0, conditions: { weather: 'rain' } }],
+  ]);
+}
+```
+
+Call `controller.abort()` when the sequence changes or its preparation deadline
+passes. Cancellation, context loss and disposal stop further submissions. The
+driver can finish work already submitted. Prefetch resolves without compiling
+on synchronous drivers. Normal drawing takes priority. Prefetch uses free slots
+only, with up to two links in progress. A live request promotes its program,
+and unused predictions are evicted first. `maxVariants` defaults to 8 and accepts
+8–24. Larger limits can reduce repeated compilation and use more memory.
+
+`prepareCloudTargets` takes absolute resolution scales relative to the canvas
+content box. It applies `cloudScale` after rounding the drawing buffer. Only
+one idle RGBA16F target is kept, at 8 bytes per pixel, separate from the active
+target. The last eligible size wins. The budget defaults to zero and is capped
+at 64 MiB. `sky.setCloudTargetCache(bytes, onChange)` replaces the budget and
+listener. Pass `0` to release the spare. `CloudTargetEvent` reports allocation,
+reuse, first use, eviction, failure and clearing. Only the spare counts toward
+`cachedBytes`.
+
+With `AtmosphereRenderer`, use `prefetchStates(states, signal)` with an iterable
+of `{ state, camera, evolution, seconds }`. Its `prepareCloudTargets` takes
+already scaled `[width, height]` pairs in cloud pixels.
+
 ## Internationalization
 
 The core's `label`/`alias` fields (`CLOUD_GENERA`, `WEATHER_PRESETS`,

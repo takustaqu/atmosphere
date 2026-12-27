@@ -2,6 +2,8 @@
 
 ## 0.15.2 — Unreleased
 
+- Added abortable shader prefetching for independent sequences of conditions. `maxVariants` can raise the default limit of 8 to 24 for repeated scenes.
+- Added an opt-in budget for one idle cloud target, advance reservations and allocation events. The default budget is zero.
 - Prevented a sky cache lockup after zooming with the clouds paused. Looking straight down now skips the cache until the sky comes back into view.
 - Kept canvas padding out of the drawing buffer and preserved automatic height when a parent constrains the canvas width.
 - Drew the complete thunderstorm for still frames, including reduced motion, even when the final shader links immediately after the first paint.

@@ -4,8 +4,8 @@
 //
 // No DOM/framework dependency. React bindings are the sample in examples/.
 
-export { Atmosphere, type AtmosphereOptions, type LightProbeOptions } from './atmosphere.js';
-export { AtmosphereRenderer, type RendererOptions, type ProbeOptions, type GpuTime } from './renderer.js';
+export { Atmosphere, type AtmosphereOptions, type LightProbeOptions, type PrefetchFrame } from './atmosphere.js';
+export { AtmosphereRenderer, type RendererOptions, type ProbeOptions, type GpuTime, type CloudTargetEvent } from './renderer.js';
 export {
   FEATURE, ALL_FEATURES, featureKey, featureKeys,
   CB_AUTO_BAND, cbVolumetricShare, type CumulonimbusMode,

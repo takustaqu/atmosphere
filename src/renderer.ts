@@ -37,8 +37,10 @@ import { CUBE_FACE_CAMERAS, DEFAULT_CAMERA, type AtmosphereState, type Camera } 
 import { sunShape } from './sundisc.js';
 import { uniformSlot, uniform1f, uniform2f, uniform3f, uniform4f, type Uniforms } from './uniforms.js';
 
-/** how many variants to keep linked at once; the least recently drawn goes first */
-const MAX_VARIANTS = 8;
+/** Leave room for the active frame, its crossfade and the sky cache. */
+const DEFAULT_VARIANTS = 8;
+const MAX_VARIANTS = 24;
+const PREFETCH_LINKS = 2;
 
 function popcount(k: number): number {
   let n = 0;
@@ -49,6 +51,8 @@ function popcount(k: number): number {
 /** one compiled program: a combination of features, and where it is in linking */
 interface Variant {
   key: number;
+  /** Only a prediction has asked for it. The first real request promotes it. */
+  speculative: boolean;
   program: WebGLProgram;
   u: Uniforms;
   linked: boolean;
@@ -140,6 +144,29 @@ const UNIFORM_NAMES = [
   'u_map0', 'u_map1', 'u_mapStep', 'u_mapMix', 'u_clouds2',
   'u_flow', 'u_flow2', 'u_box0', 'u_box1', 'u_mapWind', 'u_mapTexels', 'u_evoPerWind', 'u_morph',
 ] as const;
+
+/** Lifecycle of an RGBA16F target for the split cloud pass. */
+export interface CloudTargetEvent {
+  /** 'use' is the first draw into a target. 'clear' drops all targets. */
+  action: 'allocate' | 'reuse' | 'evict' | 'failed' | 'clear' | 'use';
+  /** Target dimensions in pixels, both zero on 'clear'. */
+  width: number;
+  height: number;
+  /** Eight bytes per pixel. */
+  bytes: number;
+  /** Bytes held by the spare alone after the change. */
+  cachedBytes: number;
+  /** Effective limit on the spare, in bytes. */
+  budgetBytes: number;
+}
+
+interface CloudTarget {
+  fbo: WebGLFramebuffer;
+  tex: WebGLTexture;
+  w: number;
+  h: number;
+  used: boolean;
+}
 
 export interface RendererOptions {
   /** which color space to render into. Defaults to `'auto'` — see {@link ColorSpaceOption} */
@@ -233,6 +260,13 @@ export interface RendererOptions {
    */
   cloudScale?: number;
   /**
+   * Bytes available for one spare cloud target across changes in resolution.
+   * Excludes the active target. Defaults to 0 (no spare), capped at 64 MiB.
+   */
+  cloudTargetCacheBytes?: number;
+  /** Changes to cloud targets. Includes sizes and memory use, never pixels. */
+  onCloudTarget?: (event: CloudTargetEvent) => void;
+  /**
    * Crepuscular rays — shafts of sunlit air fanning out from the sun through
    * the gaps in a cloud deck — at this strength, 0..1. Defaults to 0.
    *
@@ -254,6 +288,12 @@ export interface RendererOptions {
    * links another shader as its clouds, precipitation or time change.
    */
   variants?: boolean | 'shared';
+  /**
+   * Number of shader variants to keep, including prefetched programs.
+   * Defaults to 8, clamped to 8–24. A larger cache can prepare more
+   * of a known sequence ahead of time at the cost of GPU memory.
+   */
+  maxVariants?: number;
   /**
    * How the cumulonimbus's towers are drawn: `'volumetric'`, their lobes a
    * 3D density ray-marched and lit by its own self-shadowing; `'2d'`, the
@@ -348,6 +388,8 @@ export class AtmosphereRenderer {
   // the compiled variants by feature key (see FEATURE), the one that drew the
   // last frame, and the key the last frame asked for
   private variants = new Map<number, Variant>();
+  private readonly maxVariants: number;
+  private readonly prefetchWaiters = new Set<() => void>();
   private current: Variant | null = null;
   private wanted = 0;
   private frame = 0;
@@ -404,6 +446,10 @@ export class AtmosphereRenderer {
   private cloudFbo: WebGLFramebuffer | null = null;
   private cloudTex: WebGLTexture | null = null;
   private cloudSize: [number, number] = [0, 0];
+  private cloudUsed = false;
+  private cloudSpare: CloudTarget | null = null;
+  private cloudBudget = 0;
+  private onCloudTarget: RendererOptions['onCloudTarget'];
   // the sky cache (RendererOptions.skyCache): its schedule, its three
   // keyframe slots and its soft map, the state each slot is built for, and
   // the programs it drew the last frame with
@@ -452,13 +498,18 @@ export class AtmosphereRenderer {
     e.preventDefault();
     this.lost = true;
     this.stopPolling();
+    this.freeClouds(null);
   };
   private readonly onRestored = () => { this.lost = false; this.init(); };
 
   constructor(canvas: HTMLCanvasElement, options: RendererOptions = {}) {
     this.canvas = canvas;
     this.opts = options;
+    const limit = options.maxVariants ?? DEFAULT_VARIANTS;
+    this.maxVariants = Number.isFinite(limit)
+      ? Math.max(DEFAULT_VARIANTS, Math.min(MAX_VARIANTS, Math.floor(limit))) : DEFAULT_VARIANTS;
     this.cloudScaleWanted = options.cloudScale ?? 1;
+    this.setCloudTargetCache(options.cloudTargetCacheBytes ?? 0, options.onCloudTarget);
     this.raysWanted = options.rays ?? 0;
     this.cbMode = cbModeOf(options.cumulonimbus);
     this.split = options.cloudScale !== undefined;
@@ -513,12 +564,10 @@ export class AtmosphereRenderer {
     if (!this.ready) return false;
     if (this.fadeBegan > 0 && this.opts.isAnimating?.() !== false
       && performance.now() - this.fadeBegan < FIRST_PAINT_FADE_MS) return false;
-    let linking = this.linkQueue.length > 0;
-    if (!linking) for (const v of this.variants.values()) if (!v.linked && !v.failed) { linking = true; break; }
-    if (!linking) return true;
+    if (!this.linkQueue.length && !this.hasForegroundLinks()) return true;
     for (const k of this.programsFor(s)) {
       const v = this.variants.get(k);
-      if ((v && !v.linked && !v.failed) || this.linkQueue.includes(k)) return false;
+      if ((v && !v.speculative && !v.linked && !v.failed) || this.linkQueue.includes(k)) return false;
     }
     return true;
   }
@@ -582,7 +631,7 @@ export class AtmosphereRenderer {
    * featureKeys; null: the one that draws anything — under 'auto' the
    * volumetric tower, which the middle distance every sky is set at takes)
    */
-  private keysFor(s: AtmosphereState | null, camera?: Camera, aspect = 1): { key: number; share: number }[] {
+  private keysFor(s: AtmosphereState | null, camera?: Camera, aspect = 1, evolution = this.evoNow): { key: number; share: number }[] {
     // (the split program only for a frame that splits: see SPLIT_KEY)
     const sp = this.cloudScale < 1 || this.rays > 0 ? SPLIT_KEY : 0;
     let features = ALL_FEATURES;
@@ -598,7 +647,7 @@ export class AtmosphereRenderer {
     }
     const all = (features & ~FEATURE.CBVOL) | (this.cbMode !== '2d' ? FEATURE.CBVOL : 0) | sp;
     if (s === null) return [{ key: all, share: 1 }];
-    const ks = featureKeys(s, this.rays, this.cbMode, this.evoNow);
+    const ks = featureKeys(s, this.rays, this.cbMode, evolution);
     if (this.usesSharedProgram) {
       // everything in one program — the one above for a sky without a tower,
       // which either tower's program draws alike (asked for by its own key,
@@ -662,9 +711,7 @@ export class AtmosphereRenderer {
     this.probeFbo = null;
     this.probeTex = null;
     this.probeSize = [0, 0];
-    this.cloudFbo = null;
-    this.cloudTex = null;
-    this.cloudSize = [0, 0];
+    this.freeClouds(null);
     this.cloudSupport = null;
     this.skyTex = [null, null, null, null];
     this.skyFbo = [null, null, null, null];
@@ -740,11 +787,14 @@ export class AtmosphereRenderer {
     // render(), and then nothing ever says which variant to compile. If a
     // turn passes without a prepare() or a frame, compile the one program
     // that can draw anything, so onReady still comes
-    else setTimeout(() => {
-      if (!this.gl || this.lost || this.variants.size > 0) return;
-      this.wanted = this.keysFor(null)[0].key;
-      this.ensure(this.wanted);
-    }, 0);
+    else {
+      const cache = this.variants;
+      setTimeout(() => {
+        if (!this.gl || this.lost || cache !== this.variants || cache.size > 0) return;
+        this.wanted = this.keysFor(null)[0].key;
+        this.ensure(this.wanted);
+      }, 0);
+    }
   }
 
   /**
@@ -764,18 +814,111 @@ export class AtmosphereRenderer {
     if (!this.gl || this.lost) return;
     const keys = this.programsFor(s);
     if (camera) {
-      const view = this.keysFor(s, camera, this.canvas.width / Math.max(1, this.canvas.height));
-      if (view.length === 1 && this.parheliaApart(s)) view[0].key &= ~FEATURE.PARHELIA;
-      view.reverse().forEach((k) => { if (!keys.includes(k.key)) keys.unshift(k.key); });
+      const view = this.viewKeys(s, camera, this.evoNow);
+      view.reverse().forEach(key => { if (!keys.includes(key)) keys.unshift(key); });
     }
     // (what the first frame will ask for: without the parhelia, drawn apart)
     if (this.current === null) this.wanted = keys[0];
     keys.forEach((key, i) => { if (i === 0) this.ensure(key); else this.ensureLater(key); });
   }
 
+  private viewKeys(s: AtmosphereState, camera: Camera, evolution: number): number[] {
+    const view = this.keysFor(s, camera, this.canvas.width / Math.max(1, this.canvas.height), evolution);
+    if (view.length === 1 && this.parheliaApart(s)) view[0].key &= ~FEATURE.PARHELIA;
+    return view.map(pass => pass.key);
+  }
+
+  /**
+   * Warm unused program slots without drawing or changing the requested sky.
+   * Visible passes take priority over support programs, then earlier times
+   * win across all predicted sequences. Skipped without parallel compilation.
+   * Aborting stops submission. The driver can finish links already submitted.
+   */
+  async prefetchStates(
+    states: Iterable<{ state: AtmosphereState; camera: Camera; evolution: number; seconds: number }>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.parallel) return;
+    // A restored context may be the same WebGL object, but has a fresh cache.
+    const cache = this.variants;
+    const active = () => !signal.aborted && !this.lost && !!this.gl && this.variants === cache;
+    if (!active() || cache.size >= this.maxVariants) return;
+    const candidates = new Map<number, { priority: number; seconds: number }>();
+    const submitted = new Set<Variant>();
+    const collect = (key: number, priority: number, seconds: number) => {
+      const existing = cache.get(key);
+      if (existing) {
+        if (existing.speculative && !existing.linked) submitted.add(existing);
+        return;
+      }
+      const prior = candidates.get(key);
+      if (!prior || priority < prior.priority || (priority === prior.priority && seconds < prior.seconds)) {
+        candidates.set(key, { priority, seconds });
+      }
+    };
+    let slice = performance.now();
+    for (const { state, camera, evolution, seconds } of states) {
+      if (!active() || cache.size >= this.maxVariants) return;
+      for (const key of this.viewKeys(state, camera, evolution)) collect(key, 0, seconds);
+      for (const key of this.programsFor(state, evolution)) collect(key, 1, seconds);
+      // The iterable may itself be doing the animation work for a long sequence.
+      if (performance.now() - slice >= 4) {
+        await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (!active()) return;
+        slice = performance.now();
+      }
+    }
+    const ordered = [...candidates].sort((a, b) => a[1].priority - b[1].priority || a[1].seconds - b[1].seconds);
+    for (const [key] of ordered) {
+      while (active() && cache.size < this.maxVariants && !cache.has(key) && !this.canPrefetch()) {
+        await this.waitForLinks(signal);
+      }
+      if (!active() || cache.size >= this.maxVariants) break;
+      const v = this.ensure(key, true);
+      if (v?.speculative) submitted.add(v);
+    }
+    while (active() && [...submitted].some(v => !v.linked && !v.failed && cache.get(v.key) === v)) {
+      await this.waitForLinks(signal);
+    }
+  }
+
+  private canPrefetch(): boolean {
+    // The renderer's initial zero-delay task must get the first slot even
+    // when prefetchStates was called before prepare() or render().
+    if (!this.reportedReady || this.linkQueue.length) return false;
+    let pending = 0;
+    for (const v of this.variants.values()) {
+      if (v.linked || v.failed) continue;
+      if (!v.speculative || ++pending >= PREFETCH_LINKS) return false;
+    }
+    return true;
+  }
+
+  /** Share the link poll with foreground work. Loss and disposal also wake these waits. */
+  private waitForLinks(signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const wake = () => {
+        signal.removeEventListener('abort', wake);
+        this.prefetchWaiters.delete(wake);
+        resolve();
+      };
+      this.prefetchWaiters.add(wake);
+      signal.addEventListener('abort', wake, { once: true });
+    });
+  }
+
+  private wakePrefetch(): void {
+    for (const wake of this.prefetchWaiters) wake();
+  }
+
+  private hasForegroundLinks(): boolean {
+    for (const v of this.variants.values()) if (!v.speculative && !v.linked && !v.failed) return true;
+    return false;
+  }
+
   /** the variants a state is drawn with, in the order prepare() starts them */
-  private programsFor(s: AtmosphereState): number[] {
-    const ks = this.keysFor(s);
+  private programsFor(s: AtmosphereState, evolution = this.evoNow): number[] {
+    const ks = this.keysFor(s, undefined, 1, evolution);
     const out: number[] = [];
     // (a sky with parhelia is drawn without them and then again with them on
     // top: see drawParhelia. Its plain frame first, for the first frame to ask for)
@@ -793,11 +936,15 @@ export class AtmosphereRenderer {
   }
 
   /** the variant for a key, compiling it if this is the first ask */
-  private ensure(key: number): Variant | null {
+  private ensure(key: number, speculative = false): Variant | null {
     const have = this.variants.get(key);
-    if (have) return have;
+    if (have) {
+      if (!speculative) have.speculative = false;
+      return have;
+    }
     const gl = this.gl;
     if (!gl) return null;
+    if (!speculative) this.trimVariants(this.maxVariants - 1);
     const compile = (type: number, src: string): WebGLShader | null => {
       const sh = gl.createShader(type);
       if (!sh) return null;
@@ -818,7 +965,9 @@ export class AtmosphereRenderer {
     if (!vs || !fs || !prog) {
       if (vs) gl.deleteShader(vs);
       if (fs) gl.deleteShader(fs);
-      const dead: Variant = { key, program: null as unknown as WebGLProgram, u: {}, linked: false, failed: true, used: this.frame };
+      // A failed prediction leaves the slot free and a live frame can retry.
+      if (speculative) return null;
+      const dead: Variant = { key, speculative, program: null as unknown as WebGLProgram, u: {}, linked: false, failed: true, used: this.frame };
       this.variants.set(key, dead);
       this.onVariantFailed(dead);
       return dead;
@@ -830,9 +979,8 @@ export class AtmosphereRenderer {
     if (!this.linkBegan) this.linkBegan = performance.now();
     gl.deleteShader(vs);
     gl.deleteShader(fs);
-    const v: Variant = { key, program: prog, u: {}, linked: false, failed: false, used: this.frame };
+    const v: Variant = { key, speculative, program: prog, u: {}, linked: false, failed: false, used: this.frame };
     this.variants.set(key, v);
-    this.evict();
     if (!this.parallel) this.finishLink(v);
     else this.startPolling();
     return v;
@@ -847,11 +995,9 @@ export class AtmosphereRenderer {
    * beside it.
    */
   private ensureLater(key: number): void {
-    if (this.variants.has(key) || this.linkQueue.includes(key)) return;
-    if (!this.parallel) { this.ensure(key); return; }
-    for (const v of this.variants.values()) {
-      if (!v.linked && !v.failed) { this.linkQueue.push(key); return; }
-    }
+    if (this.variants.has(key)) { this.ensure(key); return; }
+    if (this.linkQueue.includes(key)) return;
+    if (this.parallel && this.hasForegroundLinks()) { this.linkQueue.push(key); return; }
     this.ensure(key);
   }
 
@@ -912,7 +1058,7 @@ export class AtmosphereRenderer {
   private standIn(key: number): Variant | null {
     let best: Variant | null = null;
     for (const v of this.variants.values()) {
-      if (!v.linked || (v.key & key) !== key) continue;
+      if (v.speculative || !v.linked || (v.key & key) !== key) continue;
       if ((v.key & NO_ANVIL_OR_LENTICULAR) && !(key & NO_ANVIL_OR_LENTICULAR)) continue;
       if ((key & FEATURE.CB) && ((v.key ^ key) & FEATURE.CBVOL)) continue;
       // (the sky cache's programs draw half a frame each: never in another's place)
@@ -922,45 +1068,48 @@ export class AtmosphereRenderer {
     return best;
   }
 
-  /** drop the least recently drawn variants past the cap, never the one in use */
-  private evict(): void {
+  /** Release later predictions first, even mid-link, then the oldest idle program. */
+  private trimVariants(limit: number): void {
     const gl = this.gl;
     if (!gl) return;
-    while (this.variants.size > MAX_VARIANTS) {
+    while (this.variants.size > limit) {
       let victim: Variant | null = null;
       for (const v of this.variants.values()) {
+        if (v.speculative) { victim = v; continue; }
+        if (victim?.speculative) continue;
         if (v === this.current || v.key === this.wanted || v.key === this.wantedVol || this.skyKeys.includes(v.key) || !(v.linked || v.failed)) continue;
         if (!victim || v.used < victim.used) victim = v;
       }
       if (!victim) return;
       if (!victim.failed) gl.deleteProgram(victim.program);
       this.variants.delete(victim.key);
+      if (victim.speculative && !victim.linked) this.wakePrefetch();
     }
   }
 
   private startPolling(): void {
     if (this.poll) return;
+    const cache = this.variants;
     const step = (): void => {
+      if (cache !== this.variants) return;
       this.poll = 0;
       const gl = this.gl, parallel = this.parallel;
       if (!gl || !parallel || this.lost) return;
       this.startFirstPaint();
-      let pending = false, finished = false;
-      for (const v of this.variants.values()) {
+      let pending = false, finished = false, progressed = false;
+      for (const v of cache.values()) {
         if (v.linked || v.failed) continue;
         if (gl.getProgramParameter(v.program, parallel.COMPLETION_STATUS_KHR)) {
           const wasReady = this.reportedReady;
           this.finishLink(v);
+          if (this.variants !== cache || this.lost) return;
+          progressed = true;
           // (the first one to be drawn is onReady's to tell; any other that
           // lands in the same turn, before or after it, is onLinked's)
-          if (wasReady === this.reportedReady) finished = true;
+          if (!v.speculative && wasReady === this.reportedReady) finished = true;
         } else pending = true;
       }
-      if (pending) {
-        // Starting the first paint inside this poll may already have
-        // scheduled the next one. Keep a single timer that loss can cancel.
-        if (!this.poll) this.poll = setTimeout(step, POLL_MS);
-      } else {
+      if (this.linkQueue.length && !this.hasForegroundLinks()) {
         // the next one that is still to do, if any (an urgent ask may have
         // started one of them since, and a shader that fails to compile
         // starts nothing to wait for)
@@ -968,6 +1117,13 @@ export class AtmosphereRenderer {
           const v = this.ensure(this.linkQueue.shift()!);
           if (v && !v.linked && !v.failed) break;
         }
+      }
+      // Starting another link in this poll may already have booked the next one.
+      if (pending && !this.poll) this.poll = setTimeout(step, POLL_MS);
+      if (progressed) {
+        // Urgent requests can briefly exceed the cap while every slot is linking.
+        this.trimVariants(this.maxVariants);
+        this.wakePrefetch();
       }
       if (finished && this.reportedReady && this.gl) this.opts.onLinked?.();
     };
@@ -1078,13 +1234,27 @@ export class AtmosphereRenderer {
     const gl = this.gl;
     if (!gl) return;
     if (!gl.getProgramParameter(v.program, gl.LINK_STATUS)) {
-      console.error('atmosphere shader link error:', gl.getProgramInfoLog(v.program));
+      if (!v.speculative) console.error('atmosphere shader link error:', gl.getProgramInfoLog(v.program));
       gl.deleteProgram(v.program);
       v.failed = true;
-      this.onVariantFailed(v);
+      if (v.speculative) this.variants.delete(v.key);
+      else this.onVariantFailed(v);
       return;
     }
+    // A shared canvas can have another renderer's program bound between frames.
+    // Read the real binding only for background work, never on the render path.
+    const previous = v.speculative ? gl.getParameter(gl.CURRENT_PROGRAM) as WebGLProgram | null : null;
     gl.useProgram(v.program);
+    try {
+      this.setupUniforms(gl, v);
+    } finally {
+      if (v.speculative) gl.useProgram(previous);
+    }
+    v.linked = true;
+    if (!v.speculative) this.checkReady();
+  }
+
+  private setupUniforms(gl: WebGLRenderingContext, v: Variant): void {
     for (const name of UNIFORM_NAMES) v.u[name] = uniformSlot(gl.getUniformLocation(v.program, name));
     // the sampler bindings live in the program, so once per program; which
     // texture each unit holds is context state, and render() re-establishes that
@@ -1096,8 +1266,6 @@ export class AtmosphereRenderer {
     gl.uniform1i(v.u.u_flow?.location ?? null, 5);
     gl.uniform1i(v.u.u_flow2?.location ?? null, 6);
     gl.uniform1i(v.u.u_morph?.location ?? null, 7);
-    v.linked = true;
-    this.checkReady();
   }
 
   /**
@@ -1128,6 +1296,7 @@ export class AtmosphereRenderer {
     this.turrets = null;
     this.failedContext = gl;
     this.gl = null;
+    this.stopPolling();
     this.checkReady();
   }
 
@@ -1139,6 +1308,7 @@ export class AtmosphereRenderer {
   }
 
   private stopPolling(): void {
+    this.wakePrefetch();
     if (!this.poll) return;
     clearTimeout(this.poll);
     this.poll = 0;
@@ -1734,6 +1904,10 @@ export class AtmosphereRenderer {
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.cloudTex);
         gl.activeTexture(gl.TEXTURE0);
+        if (!this.cloudUsed) {
+          this.cloudUsed = true;
+          this.noteCloudTarget('use', cw, ch);
+        }
         mode = 2;
       }
     }
@@ -1811,52 +1985,146 @@ export class AtmosphereRenderer {
     if (this.gpuTimes.length > 120) this.gpuTimes.splice(0, this.gpuTimes.length - 120);
   }
 
+  /** Replace the spare's budget and listener. A smaller budget never frees the active target. */
+  setCloudTargetCache(bytes: number, onChange?: RendererOptions['onCloudTarget']): void {
+    this.cloudBudget = Number.isFinite(bytes) ? Math.max(0, Math.min(64 * 1024 * 1024, Math.floor(bytes))) : 0;
+    this.onCloudTarget = onChange;
+    const spare = this.cloudSpare, gl = this.gl ?? this.failedContext;
+    if (spare && gl && spare.w * spare.h * 8 > this.cloudBudget) this.evictCloudTarget(gl, spare);
+  }
+
   /**
-   * The cloud stack's half-float target, (re)made to size. false — and
-   * cloudScale falls back to 1 for this context — where half floats cannot be
-   * rendered to and filtered.
+   * Reserve a spare by its cloud pass dimensions in pixels. As there is one
+   * spare, only the last eligible size other than the active one is needed.
+   * Leaves the active target, canvas and WebGL bindings as they were.
    */
+  prepareCloudTargets(sizes: readonly (readonly [number, number])[]): void {
+    const gl = this.gl;
+    if (!gl || this.lost || this.cloudSupport === false || !this.cloudBudget) return;
+    for (let i = sizes.length - 1; i >= 0; i--) {
+      const [w, h] = sizes[i];
+      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w * h * 8 > this.cloudBudget) continue;
+      if (this.cloudSize[0] === w && this.cloudSize[1] === h) continue;
+      if (this.cloudSpare?.w === w && this.cloudSpare.h === h) return;
+      const limit = gl.getParameter?.(gl.MAX_TEXTURE_SIZE);
+      if (limit && (w > limit || h > limit)) continue;
+      if (this.cloudSpare) this.evictCloudTarget(gl, this.cloudSpare);
+      this.cloudSpare = this.createCloudTarget(gl, w, h, true);
+      this.noteCloudTarget(this.cloudSpare ? 'allocate' : 'failed', w, h);
+      return;
+    }
+  }
+
+  /** Obtain the target for a draw, trading places with the spare on a hit. */
   private cloudTarget(gl: WebGLRenderingContext, w: number, h: number): boolean {
-    if (this.cloudSupport === false) return false;
+    if (this.lost || this.cloudSupport === false) return false;
     if (this.cloudFbo && this.cloudSize[0] === w && this.cloudSize[1] === h) return true;
+    const hit = this.cloudSpare?.w === w && this.cloudSpare.h === h ? this.cloudSpare : null;
+    if (hit) this.cloudSpare = null;
+    if (this.cloudFbo && this.cloudTex) {
+      const old = { fbo: this.cloudFbo, tex: this.cloudTex, w: this.cloudSize[0], h: this.cloudSize[1], used: this.cloudUsed };
+      this.cloudFbo = null;
+      this.cloudTex = null;
+      this.cloudSize = [0, 0];
+      this.cloudUsed = false;
+      if (old.w * old.h * 8 <= this.cloudBudget) {
+        if (this.cloudSpare) this.evictCloudTarget(gl, this.cloudSpare);
+        this.cloudSpare = old;
+      } else this.evictCloudTarget(gl, old);
+    }
+    let target = hit ?? this.createCloudTarget(gl, w, h, false);
+    // Under memory pressure, give the frame one more try without a spare.
+    if (!target && this.cloudSpare) {
+      this.evictCloudTarget(gl, this.cloudSpare);
+      target = this.createCloudTarget(gl, w, h, false);
+    }
+    this.cloudSupport = !!target;
+    if (!target) {
+      this.noteCloudTarget('failed', w, h);
+      return false;
+    }
+    this.cloudTex = target.tex;
+    this.cloudFbo = target.fbo;
+    this.cloudSize = [w, h];
+    this.cloudUsed = target.used;
+    this.noteCloudTarget(hit ? 'reuse' : 'allocate', w, h);
+    return true;
+  }
+
+  /** Only off-frame reservations need to save bindings. Avoid driver queries in a draw. */
+  private createCloudTarget(gl: WebGLRenderingContext, w: number, h: number, reserve: boolean): CloudTarget | null {
     const hf = gl.getExtension('OES_texture_half_float');
     // the composite upsamples with the sampler's bilinear filter
     const hfLinear = gl.getExtension('OES_texture_half_float_linear');
     gl.getExtension('EXT_color_buffer_half_float');
-    if (!hf || !hfLinear) { this.cloudSupport = false; return false; }
-    this.freeClouds(gl);
+    if (!hf || !hfLinear) return null;
     const tex = gl.createTexture();
     const fbo = gl.createFramebuffer();
-    if (!tex || !fbo) { this.cloudSupport = false; return false; }
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    // half float, not 8-bit: what the stack adds runs past 1.0 where lightning
-    // lights a cloud from inside, and 8 bits would clip it
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, hf.HALF_FLOAT_OES, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.cloudTex = tex;
-    this.cloudFbo = fbo;
-    if (!ok) { this.freeClouds(gl); this.cloudSupport = false; return false; }
-    this.cloudSupport = true;
-    this.cloudSize = [w, h];
-    return true;
+    if (!tex || !fbo) {
+      if (tex) gl.deleteTexture(tex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      return null;
+    }
+    // A reservation borrows the caller's active texture unit without switching it.
+    const savedTex = reserve ? gl.getParameter?.(gl.TEXTURE_BINDING_2D) ?? null : null;
+    const savedFbo = reserve ? gl.getParameter?.(gl.FRAMEBUFFER_BINDING) ?? null : null;
+    let ok = false;
+    try {
+      if (!reserve) gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      // Half float keeps the light from a lightning flash above 1.0.
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, hf.HALF_FLOAT_OES, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, savedFbo);
+      gl.bindTexture(gl.TEXTURE_2D, savedTex);
+      if (!reserve) gl.activeTexture(gl.TEXTURE0);
+      if (!ok) {
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(tex);
+      }
+    }
+    return ok ? { fbo, tex, w, h, used: false } : null;
   }
 
-  private freeClouds(gl: WebGLRenderingContext): void {
-    if (this.cloudFbo) gl.deleteFramebuffer(this.cloudFbo);
-    if (this.cloudTex) gl.deleteTexture(this.cloudTex);
+  private evictCloudTarget(gl: WebGLRenderingContext, target: CloudTarget): void {
+    if (target === this.cloudSpare) this.cloudSpare = null;
+    gl.deleteFramebuffer(target.fbo);
+    gl.deleteTexture(target.tex);
+    this.noteCloudTarget('evict', target.w, target.h);
+  }
+
+  private noteCloudTarget(action: CloudTargetEvent['action'], width: number, height: number): void {
+    const spare = this.cloudSpare;
+    this.onCloudTarget?.({
+      action, width, height, bytes: width * height * 8,
+      cachedBytes: spare ? spare.w * spare.h * 8 : 0, budgetBytes: this.cloudBudget,
+    });
+  }
+
+  /** On context loss, forget the dead handles without calling the driver. */
+  private freeClouds(gl: WebGLRenderingContext | null): void {
+    if (!this.cloudFbo && !this.cloudSpare) return;
+    if (gl) {
+      if (this.cloudFbo) gl.deleteFramebuffer(this.cloudFbo);
+      if (this.cloudTex) gl.deleteTexture(this.cloudTex);
+      if (this.cloudSpare) {
+        gl.deleteFramebuffer(this.cloudSpare.fbo);
+        gl.deleteTexture(this.cloudSpare.tex);
+      }
+    }
+    this.cloudSpare = null;
     this.cloudFbo = null;
     this.cloudTex = null;
     this.cloudSize = [0, 0];
+    this.cloudUsed = false;
+    this.noteCloudTarget('clear', 0, 0);
   }
 
   /**
@@ -2083,6 +2351,8 @@ export class AtmosphereRenderer {
    */
   dispose(options: { loseContext?: boolean } = {}): void {
     const gl = this.gl ?? this.failedContext;
+    // A resource release callback may try to start another prefetch.
+    this.gl = null;
     this.failedContext = null;
     this.stopPolling();
     this.canvas.removeEventListener('webglcontextlost', this.onLost);
@@ -2104,7 +2374,6 @@ export class AtmosphereRenderer {
         gl.getExtension('WEBGL_lose_context')?.loseContext();
       }
     }
-    this.gl = null;
     this.variants = new Map();
     this.current = null;
     this.buffer = null;

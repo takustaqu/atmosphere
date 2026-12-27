@@ -887,6 +887,45 @@ if (await sky.whenSettled()) bake();   // リンクして描かれたら true
 常に true です。`prepare` にカメラも渡すと（`renderer.prepare(state, camera)`）、
 その視野のフレームが使うプログラムを、全天用より先にコンパイルし始めます。
 
+## 時系列の先読み
+
+最初のフレームを描いたあと、`prefetchFrames` で今後の描画に使うシェーダーを準備できます。
+表示中の空やカメラは動きません。通常の系列と代替系列は、それぞれ同じ状態から予測を始めます。
+各系列には `set()` と同じ部分更新を再生位置（秒）の昇順で渡します。各系列の先頭の時刻が起点です。
+
+```ts
+const sky = new Atmosphere(canvas, {
+  weather: 'fair', cloudScale: 0.5, maxVariants: 12,
+  cloudTargetCacheBytes: 8 * 1024 * 1024,
+  onCloudTarget: event => console.log(event.action, event.cachedBytes),
+});
+const controller = new AbortController();
+if (await sky.whenSettled()) {
+  sky.prepareCloudTargets([0.8]);
+  await sky.prefetchFrames([
+    { seconds: 0, conditions: { weather: 'fair' } },
+    { seconds: 10, conditions: { ground: 'sea' } },
+  ], controller.signal, [
+    [{ seconds: 0, conditions: { weather: 'rain' } }],
+  ]);
+}
+```
+
+系列が変わったときや準備の期限に達したときは `controller.abort()` を呼びます。
+中止・コンテキスト喪失・破棄で新たな投入を止めます。投入済みの処理はドライバ側で完了することがあります。
+並列コンパイルを使えない場合は先読みを見送ります。通常描画を優先し、空き枠の範囲で最大2本ずつリンクします。
+実際に要求された版は通常扱いに戻り、枠を空ける際は未使用の先読み分から解放します。
+`maxVariants` は既定8、設定範囲は8〜24です。大きくすると再演時の再コンパイルを減らせる一方で、メモリ消費が増える場合があります。
+
+`prepareCloudTargets` には canvas の CSS コンテンツ領域に対する解像度倍率を渡します。
+描画バッファの寸法を丸めてから `cloudScale` を掛け、使用中の面とは別に最大1枚の雲用描画面を予約します。
+複数の候補では最後の有効なサイズを採用します。RGBA16F のため1画素あたり8バイトで、予算は既定0、上限64 MiBです。
+`sky.setCloudTargetCache(bytes, onChange)` は予算と通知先を更新します。予算を0にすると待機面を解放します。
+`CloudTargetEvent` は確保・再利用・初回使用・解放・失敗・全消去を通知し、`cachedBytes` には待機面だけを計上します。
+
+`AtmosphereRenderer` では `prefetchStates(states, signal)` に `{ state, camera, evolution, seconds }` の反復可能な系列を渡します。
+この低レベル API の `prepareCloudTargets` は倍率適用後の雲用描画面のピクセル寸法 `[width, height]` の配列を受け取ります。
+
 ## 多言語対応
 
 コア（`CLOUD_GENERA` / `WEATHER_PRESETS` / `FILTER_PRESETS`）の `label` / `alias` は英語です。
